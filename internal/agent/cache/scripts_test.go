@@ -7,6 +7,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/attemptproxy"
+	"github.com/VaalaCat/ai-gateway/internal/pkg/events"
 	"github.com/stretchr/testify/assert"
 	"gorm.io/datatypes"
 )
@@ -80,4 +81,27 @@ func TestStore_ScriptEngineRunsMatchingScriptsByPriority(t *testing.T) {
 func TestStore_ScriptEngineNonNil(t *testing.T) {
 	s := NewStore(nil, config.AgentCacheConfig{})
 	assert.NotNil(t, s.ScriptEngine())
+}
+
+func TestStore_ScriptEngineUsesSyncedHookTimeout(t *testing.T) {
+	s := NewStore(nil, config.AgentCacheConfig{})
+	s.LoadScripts([]models.AdminScript{{
+		ID: 1, Name: "限时钩子", Enabled: true,
+		Code: `function onUpstreamRequest(ctx) {
+			const until = Date.now() + 80;
+			while (Date.now() < until) {}
+			ctx.body.done = true;
+		}`,
+	}})
+	engine := s.ScriptEngine()
+	input := script.HookInput{Hook: script.HookUpstream, Body: []byte("{}")}
+	s.LoadSettings([]models.Setting{{Key: "script_hook_timeout_ms", Value: "5000"}})
+	result := engine.Run(input)
+	assert.JSONEq(t, `{"done":true}`, string(result.Body))
+
+	s.HandleSyncEvent(events.EntitySetting, events.ActionUpdate, []byte(`{"key":"script_hook_timeout_ms","value":"1"}`))
+	result = engine.Run(input)
+	assert.False(t, result.Rejected)
+	assert.False(t, result.Changed)
+	assert.Equal(t, input.Body, result.Body)
 }

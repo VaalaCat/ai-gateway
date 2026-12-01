@@ -93,6 +93,7 @@ function SwitchRow({
 
 // NumField 是带说明的数字输入项;移动端整宽、桌面定宽,便于塞进两列栅格。
 function NumField({
+  id,
   label,
   desc,
   value,
@@ -103,6 +104,7 @@ function NumField({
   humanizeAs,
   onChange,
 }: {
+  id?: string;
   label: string;
   desc: string;
   value: string;
@@ -115,9 +117,10 @@ function NumField({
 }) {
   return (
     <div className="space-y-1.5">
-      <Label>{label}</Label>
+      <Label htmlFor={id}>{label}</Label>
       <p className="text-label text-muted-foreground">{desc}</p>
       <NumberUnitInput
+        id={id}
         type="number"
         min={min}
         max={max}
@@ -251,6 +254,7 @@ function SystemInfoCard({
 }
 
 interface RequestPathSettingsDraft {
+  scriptHookTimeout: TextSettingInput;
   fallbackSleep: TextSettingInput;
   maxRetriesPerChannel: TextSettingInput;
   retryMaxChannels: TextSettingInput;
@@ -292,6 +296,21 @@ function RequestPathSettingsContent({
       onSave={saveAction.run}
     >
       <AgentRelaySettings />
+      <Separator />
+      <SettingsGroup title={t("secDynamicScripts")}>
+        <NumField
+          id="script-hook-timeout"
+          label={t("scriptHookTimeout")}
+          desc={t("scriptHookTimeoutDesc")}
+          value={draft.scriptHookTimeout.value}
+          min={1}
+          max={5000}
+          step={1}
+          unit="ms"
+          humanizeAs="milliseconds"
+          onChange={draft.scriptHookTimeout.change}
+        />
+      </SettingsGroup>
       <Separator />
       <SettingsGroup title={t("resilienceDefaults")}>
         <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
@@ -729,6 +748,7 @@ export default function SystemMaintenancePage() {
   );
 
   const [traceMaxBodyKB, setTraceMaxBodyKB] = useState<number | null>(null);
+  const [scriptHookTimeoutInput, setScriptHookTimeoutInput] = useState<string | null>(null);
   const [proxyUrlInput, setProxyUrlInput] = useState<string | null>(null);
   const [fallbackSleepInput, setFallbackSleepInput] = useState<string | null>(
     null,
@@ -774,6 +794,9 @@ export default function SystemMaintenancePage() {
     : 64;
   const displayKB = traceMaxBodyKB ?? currentTraceKB;
   const traceHasChanges = displayKB !== currentTraceKB;
+  const currentScriptHookTimeout = settings?.settings?.script_hook_timeout_ms ?? "50";
+  const displayScriptHookTimeout = scriptHookTimeoutInput ?? currentScriptHookTimeout;
+  const scriptHookTimeoutHasChanges = displayScriptHookTimeout !== currentScriptHookTimeout;
 
   const currentProxyUrl = settings?.settings?.proxy_url ?? "";
   const displayProxyUrl = proxyUrlInput ?? currentProxyUrl;
@@ -1043,6 +1066,7 @@ export default function SystemMaintenancePage() {
     displayImageInlineHostAllowlist !== currentImageInlineHostAllowlist;
 
   const hasChanges =
+    scriptHookTimeoutHasChanges ||
     genericAPISettingsHaveChanges ||
     traceHasChanges ||
     proxyHasChanges ||
@@ -1079,6 +1103,14 @@ export default function SystemMaintenancePage() {
 
   const handleSaveSettings = () => {
     const updates: Record<string, string> = {};
+    if (scriptHookTimeoutHasChanges) {
+      const timeout = Number(displayScriptHookTimeout);
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > 5000) {
+        toast.error(t("scriptHookTimeoutRangeError"));
+        return;
+      }
+      updates.script_hook_timeout_ms = String(timeout);
+    }
     if (genericAPISettingsHaveChanges) {
       const genericAPIUpdates = buildGenericAPISettingUpdates(
         currentGenericAPISettings,
@@ -1272,6 +1304,7 @@ export default function SystemMaintenancePage() {
       {
         onSuccess: () => {
           toast.success(t("settingsSaved"));
+          setScriptHookTimeoutInput(null);
           setTraceMaxBodyKB(null);
           setProxyUrlInput(null);
           setRegistrationInput(null);
@@ -1319,6 +1352,10 @@ export default function SystemMaintenancePage() {
     run: handleSaveSettings,
   };
   const requestPathDraft: RequestPathSettingsDraft = {
+    scriptHookTimeout: {
+      value: displayScriptHookTimeout,
+      change: setScriptHookTimeoutInput,
+    },
     fallbackSleep: {
       value: displayFallbackSleep,
       change: setFallbackSleepInput,
