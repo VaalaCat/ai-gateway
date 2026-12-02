@@ -140,6 +140,13 @@ test("controls number hints from the real input focus and non-touch hover", () =
 test("wires raw system setting units to human-readable number hints", () => {
   const mappings = [
     {
+      label: "scriptHookTimeout",
+      value: "draft.scriptHookTimeout.value",
+      unit: 'unit="ms"',
+      humanizeAs: "milliseconds",
+      onChange: "draft.scriptHookTimeout.change",
+    },
+    {
       label: "fallbackSleep",
       value: "draft.fallbackSleep.value",
       unit: 'unit="ms"',
