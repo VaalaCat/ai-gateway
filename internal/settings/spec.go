@@ -17,10 +17,11 @@ package settings
 // 该 struct 通过 atomic.Pointer 在 agent cache.Store 内保存当前快照,
 // 调用方走 cache.Settings() 拿到 value copy(immutable,无需锁)。
 type AgentSettings struct {
-	TraceMaxBodySize int `setting:"trace_max_body_size,65536,4096,16777216"`
-	FallbackSleepMs  int `setting:"fallback_sleep_ms,1000,0,60000"`
-	AffinityEnabled  int `setting:"affinity_enabled,1,0,1"`
-	AffinityTTLSec   int `setting:"affinity_ttl_sec,300,0,86400"`
+	TraceMaxBodySize    int `setting:"trace_max_body_size,65536,4096,16777216"`
+	ScriptHookTimeoutMs int `setting:"script_hook_timeout_ms,50,1,5000"`
+	FallbackSleepMs     int `setting:"fallback_sleep_ms,1000,0,60000"`
+	AffinityEnabled     int `setting:"affinity_enabled,1,0,1"`
+	AffinityTTLSec      int `setting:"affinity_ttl_sec,300,0,86400"`
 
 	// Channel 韧性(failsafe)默认参数;每 channel 可在渠道表单覆盖。
 	MaxRetriesPerChannel int `setting:"max_retries_per_channel,2,0,10"`

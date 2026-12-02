@@ -124,7 +124,8 @@ func NewStore(client app.WSClient, cfg config.AgentCacheConfig) *Store {
 	}
 
 	s.logger = zap.NewNop()
-	s.scripts = newScriptStore(s.logger)
+	s.scripts = &scriptStore{items: make(map[uint]scriptEntry)}
+	s.initScriptEngine()
 
 	negTTL := resolveNegativeTTL(cfg.NegativeTTLSeconds)
 
@@ -226,7 +227,7 @@ func (s *Store) SetLogger(l *zap.Logger) {
 	}
 	s.logger = l
 	if s.scripts != nil {
-		s.scripts.setLogger(l)
+		s.initScriptEngine()
 	}
 }
 

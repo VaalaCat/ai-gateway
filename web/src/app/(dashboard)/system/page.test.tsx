@@ -235,6 +235,29 @@ it("saves a request-path draft from the policy tab with the existing payload sha
   );
 });
 
+it("读取、校验并保存脚本钩子超时", () => {
+  mocks.settings = { script_hook_timeout_ms: "200" };
+  render(<SystemMaintenancePage />);
+  const panel = within(panelForTab("tabs.requestPath"));
+  const input = panel.getByRole("spinbutton", { name: "scriptHookTimeout" });
+  const save = panel.getByRole("button", { name: "saveSettings" });
+  expect(input).toHaveValue(200);
+
+  for (const value of ["", "1.5", "5001"]) {
+    fireEvent.change(input, { target: { value } });
+    fireEvent.click(save);
+    expect(mocks.toastError).toHaveBeenCalledWith("scriptHookTimeoutRangeError");
+    expect(mocks.updateSettings).not.toHaveBeenCalled();
+  }
+
+  fireEvent.change(input, { target: { value: "500" } });
+  fireEvent.click(save);
+  expect(mocks.updateSettings).toHaveBeenCalledWith(
+    { settings: { script_hook_timeout_ms: "500" } },
+    expect.objectContaining({ onSuccess: expect.any(Function) }),
+  );
+});
+
 it("loads all Generic API queue and timeout settings", () => {
   mocks.settings = {
     api_usage_queue_capacity: "12345",
