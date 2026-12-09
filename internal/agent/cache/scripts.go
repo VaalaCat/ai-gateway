@@ -3,6 +3,7 @@ package cache
 import (
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/script"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -23,17 +24,12 @@ type scriptStore struct {
 	engine *script.Engine
 }
 
-func newScriptStore(logger *zap.Logger) *scriptStore {
-	ss := &scriptStore{items: map[uint]scriptEntry{}, logger: logger}
-	ss.engine = script.NewEngine(ss, logger, 0) // 0 => 默认 50ms
-	return ss
-}
-
-// setLogger 把真实 logger 接到 scriptStore 与其共享 engine。
-// 仅启动期调用（Store.SetLogger），无并发，直接替换 engine 安全。
-func (ss *scriptStore) setLogger(l *zap.Logger) {
-	ss.logger = l
-	ss.engine = script.NewEngine(ss, l, 0)
+// 启动时装配共享引擎，钩子执行时从同步配置快照读取超时。
+func (s *Store) initScriptEngine() {
+	s.scripts.logger = s.logger
+	s.scripts.engine = script.NewEngineWithTimeoutSource(s.scripts, s.logger, func() time.Duration {
+		return time.Duration(s.Settings().ScriptHookTimeoutMs) * time.Millisecond
+	})
 }
 
 func (ss *scriptStore) compileInto(dst map[uint]scriptEntry, s models.AdminScript) {

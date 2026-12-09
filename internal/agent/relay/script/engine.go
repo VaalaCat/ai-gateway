@@ -22,7 +22,7 @@ type ScriptProvider interface {
 type Engine struct {
 	provider ScriptProvider
 	logger   *zap.Logger
-	timeout  time.Duration
+	timeout  func() time.Duration
 }
 
 // NewEngine 构造引擎。timeout <= 0 时回落到 50ms。
@@ -30,6 +30,11 @@ func NewEngine(provider ScriptProvider, logger *zap.Logger, timeout time.Duratio
 	if timeout <= 0 {
 		timeout = 50 * time.Millisecond
 	}
+	return NewEngineWithTimeoutSource(provider, logger, func() time.Duration { return timeout })
+}
+
+// NewEngineWithTimeoutSource 在每个脚本钩子启动时读取当前执行时限。
+func NewEngineWithTimeoutSource(provider ScriptProvider, logger *zap.Logger, timeout func() time.Duration) *Engine {
 	return &Engine{provider: provider, logger: logger, timeout: timeout}
 }
 
@@ -163,7 +168,7 @@ func (e *Engine) runOne(sc *Compiled, in HookInput) (res HookResult) {
 		return goja.Undefined()
 	})
 
-	timer := time.AfterFunc(e.timeout, func() { rt.Interrupt(timeoutSentinel) })
+	timer := time.AfterFunc(e.timeout(), func() { rt.Interrupt(timeoutSentinel) })
 	_, hookErr := fn(goja.Undefined(), ctxObj)
 	// 只有干净停掉定时器（返回 true）才说明 timeout goroutine 不会再并发 Interrupt，
 	// 该 runtime 才可安全归还池。若定时器已触发，Interrupt 可能与 ClearInterrupt 竞争、

@@ -57,6 +57,16 @@ func TestApply_KnownKey(t *testing.T) {
 	require.Equal(t, 2500, s.FallbackSleepMs)
 }
 
+func TestScriptHookTimeoutSetting(t *testing.T) {
+	const key = "script_hook_timeout_ms"
+	require.Equal(t, "50", Defaults()[key])
+	require.NoError(t, Validate(key, "1"))
+	require.NoError(t, Validate(key, "5000"))
+	for _, invalid := range []string{"", "0", "5001", "1.5"} {
+		require.Error(t, Validate(key, invalid))
+	}
+}
+
 func TestApply_UnknownKey_Ignored(t *testing.T) {
 	var s AgentSettings
 	require.NoError(t, Apply(&s, "no_such_key", "x"))
@@ -100,7 +110,7 @@ func TestValidate_NoMutation(t *testing.T) {
 func TestKeys_DeclarationOrder(t *testing.T) {
 	keys := Keys()
 	require.Equal(t, []string{
-		"trace_max_body_size", "fallback_sleep_ms", "affinity_enabled", "affinity_ttl_sec",
+		"trace_max_body_size", "script_hook_timeout_ms", "fallback_sleep_ms", "affinity_enabled", "affinity_ttl_sec",
 		"max_retries_per_channel", "retry_backoff_base_ms", "retry_backoff_max_ms",
 		"breaker_threshold", "breaker_cooldown_ms", "breaker_enabled", "retry_max_channels",
 		"byok_billing_mode", "min_quota_reserve",
