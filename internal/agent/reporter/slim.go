@@ -3,6 +3,7 @@ package reporter
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -25,10 +26,7 @@ const slimMarker = "[trimmed: oversized entry exceeded upload budget after repea
 
 // slimEntry 剥离单条日志的 trace body 字段,只留 header/路径/状态码/账单等其它字段。
 //
-// 调用方必须保证 e 指向的是 PeekBatch 返回的拷贝而非 store 内部数据本身——
-// AttemptTraces 是 slice,浅拷贝只复制了 slice header、底层数组仍与 store 共享,
-// 这里会先克隆一份底层数组再改字段,不会污染 store 里仍要重试的原始条目
-// (对应 uploader.go 里"操作 peeked 副本,不需要 store 侧的可变 API"的设计)。
+// 写入剥离标记前先复制 AttemptTraces 切片。
 func slimEntry(e *protocol.UsageLogEntry) {
 	advanceTraceRetention(e, models.TraceRetentionBodyTrimmed)
 	if len(e.AttemptTraces) > 0 {
@@ -69,7 +67,7 @@ func slimEntry(e *protocol.UsageLogEntry) {
 // marshal 后超过 slimThresholdBytes 的条目。如果一个都没超阈值(说明这是纯网络故障,
 // 不是某条巨型 trace 卡住了队头),原样返回、什么都不剥离,避免误伤小条目的诊断数据。
 //
-// 输入 batch 不会被就地修改(返回的是新 slice);输出用于本次上传尝试,不影响 store。
+// 输入 batch 不会被就地修改(返回的是新 slice);输出用于本次上传尝试,不改原用量。
 func slimOversizedEntries(batch []protocol.UsageLogEntry, logger *zap.Logger) []protocol.UsageLogEntry {
 	type oversizedEntry struct {
 		idx    int
@@ -111,6 +109,13 @@ func slimOversizedEntries(batch []protocol.UsageLogEntry, logger *zap.Logger) []
 		zap.Int("bytes_before", bytesBefore),
 		zap.Int("bytes_after", bytesAfter))
 	return out
+}
+
+// entrySize 计算用量 JSON 的字节数。
+func entrySize(usage protocol.ReportedUsage) int {
+	// 1. 编码单条用量。
+	encoded, _ := json.Marshal(usage)
+	return len(encoded)
 }
 
 func slimOversizedReportedUsage(batch []protocol.ReportedUsage, logger *zap.Logger) []protocol.ReportedUsage {
@@ -195,7 +200,7 @@ func uploadTimeoutFor(bodyLen int) time.Duration {
 	return timeout
 }
 
-// 降级级别:挂在 retryItem 上的持久阶梯(L1 例外,发送时现算不落条目,见 spec §5)。
+// 降级级别标记用量流中保留的正文范围。
 const (
 	DegradeNone        = 0
 	DegradeSlimBody    = 1
@@ -241,7 +246,7 @@ func advanceTraceRetention(e *protocol.UsageLogEntry, next models.TraceRetention
 	e.TraceRetentionStatus = next
 }
 
-// applyDegrade 把 e 就地推到 level:只升不降、幂等。retryItem 保存上传重试级别，
+// applyDegrade 把 e 就地推到 level：只升不降、幂等。
 // TraceRetentionStatus 保存最终对用户可见的保留结果。
 func applyDegrade(e *protocol.UsageLogEntry, level int) {
 	if level < DegradeStripTrace {
@@ -273,6 +278,70 @@ func applyUsageDegrade(usage *protocol.ReportedUsage, level int) {
 		entry.Trace = nil
 		usage.API = &entry
 	}
+}
+
+const usageMaxMsgSize = 1 << 20
+
+// ErrUsageTooLarge 表示裁剪后仍放不进单条用量消息。
+var ErrUsageTooLarge = errors.New("usage entry exceeds the message size limit")
+
+// encodeUsage 按保留级别裁剪用量副本，返回首个未超限的 JSON。
+func encodeUsage(usage protocol.ReportedUsage) (body []byte, level int, err error) {
+	// 1. 按已知超限的字段选出首个编码级别。
+	if len(usage.RequestID()) > usageMaxMsgSize {
+		return nil, DegradeBillingOnly, ErrUsageTooLarge
+	}
+	firstLevel := DegradeNone
+	if llmUsage := usage.LLM; llmUsage != nil {
+		if len(llmUsage.ErrorMessage) > usageMaxMsgSize {
+			return nil, DegradeBillingOnly, ErrUsageTooLarge
+		}
+		if len(llmUsage.TraceData) > usageMaxMsgSize {
+			firstLevel = DegradeStripTrace
+		} else {
+			for _, trace := range llmUsage.AttemptTraces {
+				if max(len(trace.InboundBody), len(trace.OutboundBody), len(trace.ResponseBody), len(trace.ClientResponseBody),
+					len(trace.InboundHeaders), len(trace.OutboundHeaders), len(trace.ResponseHeaders)) > usageMaxMsgSize {
+					firstLevel = DegradeStripTrace
+					break
+				}
+			}
+		}
+		for _, attempt := range llmUsage.FallbackChain {
+			if max(len(attempt.ChannelName), len(attempt.RealModel), len(attempt.ErrorMessage)) > usageMaxMsgSize {
+				firstLevel = DegradeBillingOnly
+				break
+			}
+		}
+	} else if apiUsage := usage.API; apiUsage != nil {
+		if len(apiUsage.ErrorMessage) > usageMaxMsgSize {
+			return nil, DegradeBillingOnly, ErrUsageTooLarge
+		}
+		if trace := apiUsage.Trace; trace != nil {
+			for _, capture := range [...]*apiattempt.APIBodyCapture{trace.SourceRequestBody, trace.RequestBody, trace.ResponseBody} {
+				if capture != nil && len(capture.Data) > usageMaxMsgSize {
+					firstLevel = DegradeStripTrace
+					break
+				}
+			}
+		}
+	}
+
+	// 2. 逐级裁剪副本并检查实际编码的字节数。API 去掉 trace 后没有下一档。
+	for _, level = range [...]int{DegradeNone, DegradeStripTrace, DegradeBillingOnly} {
+		if level < firstLevel {
+			continue
+		}
+		if level != DegradeNone && usage.API != nil && usage.API.Trace == nil {
+			break
+		}
+		applyUsageDegrade(&usage, level)
+		body, err = json.Marshal(usage)
+		if err != nil || len(body) <= usageMaxMsgSize {
+			return body, level, err
+		}
+	}
+	return nil, DegradeBillingOnly, ErrUsageTooLarge
 }
 
 // markDegrade 把 degrade 标记合并进 Other(JSON object);Other 解析失败(裸文本/

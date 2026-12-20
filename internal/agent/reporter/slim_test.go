@@ -2,7 +2,9 @@
 package reporter
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +240,175 @@ func degradeFixture() protocol.UsageLogEntry {
 		AttemptTraces: []models.UsageLogTrace{{InboundBody: "big", ResponseBody: "big"}},
 		Other:         `{"foo":"bar"}`,
 	}
+}
+
+func TestEncodeUsage(t *testing.T) {
+	// 1. 用不转义的 trace 字符填满实际 JSON 的剩余字节。
+	const maxMsgSize = 1 << 20
+	llmUsage := degradeFixture()
+	llmUsage.ChannelID = 7
+	llmUsage.PriceRatio = 1.5
+	llmUsage.AutoDisableTriggers = []attemptproxy.ChannelAutoDisableTrigger{autoDisableTrigger()}
+	llmUsage.TraceRetentionStatus = models.TraceRetentionFull
+	llmUsage.TraceData = "x"
+	baseBody, err := json.Marshal(protocol.ReportedUsage{LLM: &llmUsage})
+	require.NoError(t, err)
+	traceAtLimit := strings.Repeat("x", maxMsgSize-len(baseBody)+1)
+
+	// 2. 按用量类型和超限字段准备条目。
+	tests := []struct {
+		name         string
+		traceData    string
+		attemptBody  string
+		candidate    string
+		errorMessage string
+		apiBody      string
+		originalSize int
+		wantLevel    int
+		wantErr      error
+	}{
+		{
+			name:         "exactly one MiB",
+			traceData:    traceAtLimit,
+			originalSize: maxMsgSize,
+			wantLevel:    DegradeNone,
+		},
+		{
+			name:         "one byte over",
+			traceData:    traceAtLimit + "x",
+			originalSize: maxMsgSize + 1,
+			wantLevel:    DegradeStripTrace,
+		},
+		{
+			name:      "escaping pushes JSON over the limit",
+			traceData: strings.Repeat("<\\\n", maxMsgSize/4),
+			wantLevel: DegradeStripTrace,
+		},
+		{
+			name:      "16 MiB trace data",
+			traceData: strings.Repeat("x", 16<<20),
+			wantLevel: DegradeStripTrace,
+		},
+		{
+			name:        "oversized attempt trace body",
+			attemptBody: strings.Repeat("x", maxMsgSize+1),
+			wantLevel:   DegradeStripTrace,
+		},
+		{
+			name:      "oversized fallback chain",
+			candidate: strings.Repeat("x", maxMsgSize+1),
+			wantLevel: DegradeBillingOnly,
+		},
+		{
+			name:      "fallback JSON remains over the limit after stripping traces",
+			candidate: strings.Repeat("x", maxMsgSize),
+			wantLevel: DegradeBillingOnly,
+		},
+		{
+			name:         "non-trace field exceeds final budget",
+			errorMessage: strings.Repeat("x", maxMsgSize),
+			wantErr:      ErrUsageTooLarge,
+		},
+		{
+			name:      "oversized API trace body",
+			apiBody:   strings.Repeat("x", maxMsgSize+1),
+			wantLevel: DegradeStripTrace,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			testLLMUsage := llmUsage
+			if test.traceData != "" {
+				testLLMUsage.TraceData = test.traceData
+			}
+			if test.attemptBody != "" {
+				testLLMUsage.AttemptTraces = []models.UsageLogTrace{{InboundBody: test.attemptBody}}
+			}
+			if test.candidate != "" {
+				testLLMUsage.FallbackChain = []models.AttemptRecord{{ChannelName: test.candidate}}
+			}
+			testLLMUsage.ErrorMessage = test.errorMessage
+			usage := protocol.ReportedUsage{LLM: &testLLMUsage}
+			if test.apiBody != "" {
+				usage = protocol.ReportedUsage{API: &protocol.APIUsageEntry{
+					RequestID:     "api-req-x",
+					RequestBytes:  100,
+					ResponseBytes: 200,
+					APIUpstreamID: 14,
+					Trace: &protocol.APITraceEntry{ResponseBody: &apiattempt.APIBodyCapture{
+						Captured: true,
+						Data:     test.apiBody,
+					}},
+				}}
+			}
+			before, err := json.Marshal(usage)
+			require.NoError(t, err)
+			if test.originalSize != 0 {
+				require.Len(t, before, test.originalSize)
+			} else {
+				require.Greater(t, len(before), maxMsgSize)
+			}
+
+			// 3. 编码整条用量并比较裁剪前后的原条目。
+			body, level, err := encodeUsage(usage)
+			after, marshalErr := json.Marshal(usage)
+			require.NoError(t, marshalErr)
+			require.True(t, bytes.Equal(before, after), "encodeUsage 修改了原条目")
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
+				require.Empty(t, body)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.wantLevel, level)
+			require.LessOrEqual(t, len(body), maxMsgSize)
+			if level == DegradeNone {
+				require.True(t, bytes.Equal(before, body), "未超限的条目应原样编码")
+			}
+
+			// 4. 解码并核对保留的账单与裁剪结果。
+			var got protocol.ReportedUsage
+			require.NoError(t, json.Unmarshal(body, &got))
+			require.Equal(t, usage.QueueID(), got.QueueID())
+			if usage.API != nil {
+				wantAPIUsage := *usage.API
+				wantAPIUsage.Trace = nil
+				require.Nil(t, got.LLM)
+				require.Equal(t, &wantAPIUsage, got.API)
+				return
+			}
+			require.NotNil(t, got.LLM)
+			require.Equal(t, llmUsage.PromptTokens, got.LLM.PromptTokens)
+			require.Equal(t, llmUsage.CompletionTokens, got.LLM.CompletionTokens)
+			require.Equal(t, llmUsage.PriceRatio, got.LLM.PriceRatio)
+			require.Equal(t, llmUsage.ChannelID, got.LLM.ChannelID)
+			require.Equal(t, llmUsage.AutoDisableTriggers, got.LLM.AutoDisableTriggers)
+			if level >= DegradeStripTrace {
+				require.Empty(t, got.LLM.TraceData)
+				require.Empty(t, got.LLM.AttemptTraces)
+			}
+			switch level {
+			case DegradeStripTrace:
+				require.Equal(t, models.TraceRetentionStripped, got.LLM.TraceRetentionStatus)
+				require.Equal(t, testLLMUsage.FallbackChain, got.LLM.FallbackChain)
+			case DegradeBillingOnly:
+				require.Equal(t, models.TraceRetentionBillingOnly, got.LLM.TraceRetentionStatus)
+				require.Empty(t, got.LLM.FallbackChain)
+			}
+		})
+	}
+}
+
+func TestEncodeUsageMarshalError(t *testing.T) {
+	// 1. 编码包含无效倍率的用量并检查原始编码错误。
+	body, level, err := encodeUsage(protocol.ReportedUsage{LLM: &protocol.UsageLogEntry{
+		RequestID:  "invalid-price-ratio",
+		PriceRatio: math.NaN(),
+	}})
+	var marshalErr *json.UnsupportedValueError
+	require.ErrorAs(t, err, &marshalErr)
+	require.Empty(t, body)
+	require.Equal(t, DegradeNone, level)
 }
 
 func TestApplyDegradeStripTrace(t *testing.T) {

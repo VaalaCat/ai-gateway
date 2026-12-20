@@ -1318,10 +1318,12 @@ func buildEmbeddedAgentConfig(mc *config.MasterRuntimeConfig, masterListen, list
 	return &config.AgentRuntimeConfig{
 		LogLevel: mc.LogLevel,
 		Agent: config.AgentConfig{
-			Listen:          masterListen,
-			MasterURL:       masterURL,
-			CredentialsFile: mc.Agent.CredentialsFile,
-			Cache:           mc.Agent.Cache,
+			Listen:              masterListen,
+			MasterURL:           masterURL,
+			CredentialsFile:     mc.Agent.CredentialsFile,
+			InstanceName:        mc.Agent.InstanceName,
+			TakeoverWaitSeconds: mc.Agent.TakeoverWaitSeconds,
+			Cache:               mc.Agent.Cache,
 		},
 		Runtime: mc.Runtime,
 		Relay:   mc.Relay,

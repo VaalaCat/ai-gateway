@@ -22,42 +22,46 @@ var _ app.Reporter = (*Reporter)(nil)
 var ErrReporterClosing = errors.New("reporter: closing")
 var ErrReporterNotStarted = errors.New("reporter: not started")
 
-// Reporter 订阅 usage.completed,把条目写入 PendingUsageStore,由 UsageUploader
-// 经 HTTP acked 投递给 master(spec §4:acked 才清,at-least-once + master 幂等)。
-// 不再走 ws Notify(旧路径 fire-and-forget 会静默丢,见 spec §1.2)。
+// Reporter 将模型和通用 API 用量写入本地流，并管理上传器和文件流的生命周期。
 type Reporter struct {
-	bus            app.EventBus
-	logger         *zap.Logger
-	store          PendingUsageStore
-	uploader       *UsageUploader
-	snapshot       *Snapshotter // nil 时(旧调用方/测试)照旧只走内存,不做磁盘快照
-	cancel         context.CancelFunc
-	usageSub       eventbus.Subscription
-	mu             sync.Mutex
-	workers        conc.WaitGroup
-	started        bool
-	running        bool
-	startDone      chan struct{}
-	startErr       error
-	closing        bool
-	usageCallbacks int
-	usageChanged   chan struct{}
-	closeOnce      sync.Once
-	doneOnce       sync.Once
-	done           chan struct{}
-	activeWorkers  atomic.Int64
+	bus                  app.EventBus
+	logger               *zap.Logger
+	stream               *UsageStream
+	uploader             *UsageUploader
+	stopPulling          context.CancelFunc
+	cancelUpload         context.CancelFunc
+	usageSub             eventbus.Subscription
+	mu                   sync.Mutex
+	workers              conc.WaitGroup
+	started              bool
+	running              bool
+	startDone            chan struct{}
+	startErr             error
+	closing              bool
+	usageCallbacks       int
+	usageChanged         chan struct{}
+	closeOnce            sync.Once
+	done                 chan struct{}
+	activeWorkers        atomic.Int64
+	droppedWithoutStream atomic.Uint64
 }
 
-// New 的 snapshot 参数可以是 nil——旧调用方和大多数测试构造 Reporter 时不关心磁盘
-// 快照,nil 时 Start 既不 Restore 也不起 Snapshot.Run,行为等同快照功能上线之前。
-func New(bus app.EventBus, logger *zap.Logger, store PendingUsageStore, uploader *UsageUploader, snapshot *Snapshotter) *Reporter {
+// New 创建共用一个本地流的用量上报器。流不可用时仍接收用量事件。
+func New(bus app.EventBus, logger *zap.Logger, stream *UsageStream, uploader *UsageUploader) *Reporter {
+	// 1. 绑定用量入口、文件流和上传器。
 	return &Reporter{
-		bus: bus, logger: logger, store: store, uploader: uploader, snapshot: snapshot,
-		done: make(chan struct{}), usageChanged: make(chan struct{}, 1),
+		bus:          bus,
+		logger:       logger,
+		stream:       stream,
+		uploader:     uploader,
+		done:         make(chan struct{}),
+		usageChanged: make(chan struct{}, 1),
 	}
 }
 
+// Start 订阅模型用量，有文件流时启动上传器。
 func (r *Reporter) Start(ctx context.Context) error {
+	// 1. 登记启动并共享首次启动的结果。
 	if ctx == nil {
 		return errors.New("reporter: nil start context")
 	}
@@ -80,39 +84,39 @@ func (r *Reporter) Start(ctx context.Context) error {
 	done := r.startDone
 	r.mu.Unlock()
 
-	if r.snapshot != nil {
-		if _, err := r.snapshot.Restore(); err != nil {
-			r.logger.Error("backlog snapshot restore failed, starting with empty backlog", zap.Error(err))
-		}
-	}
-	workerCtx, cancel := context.WithCancel(ctx)
-	sub, err := events.SubscribeUsageCompleted(r.bus, func(_ context.Context, entry protocol.UsageLogEntry) error {
-		return r.appendUsage(entry)
+	// 2. 订阅模型用量。
+	pullCtx, stopPulling := context.WithCancel(ctx)
+	sub, err := events.SubscribeUsageCompleted(r.bus, func(ctx context.Context, entry protocol.UsageLogEntry) error {
+		return r.appendUsage(ctx, entry)
 	})
 	if err != nil {
-		cancel()
+		stopPulling()
 		err = fmt.Errorf("subscribe usage.completed: %w", err)
 		r.finishStart(done, err)
 		return err
 	}
 
+	// 3. 开放用量入口；文件流可用时启动上传。
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
 		_ = sub.Unsubscribe()
-		cancel()
+		stopPulling()
 		err := ErrReporterClosing
 		r.finishStart(done, err)
 		return err
 	}
-	r.cancel = cancel
+	r.stopPulling = stopPulling
 	r.usageSub = sub
 	r.running = true
-	r.activeWorkers.Add(1)
-	r.workers.Go(func() { r.runWorker(func() { r.uploader.Run(workerCtx) }) })
-	if r.snapshot != nil {
+	if r.stream != nil {
+		uploadCtx, cancelUpload := context.WithCancel(context.WithoutCancel(ctx))
+		r.cancelUpload = cancelUpload
 		r.activeWorkers.Add(1)
-		r.workers.Go(func() { r.runWorker(func() { r.snapshot.Run(workerCtx) }) })
+		r.workers.Go(func() {
+			defer r.activeWorkers.Add(-1)
+			r.uploader.Run(pullCtx, uploadCtx)
+		})
 	}
 	r.startErr = nil
 	r.mu.Unlock()
@@ -120,69 +124,69 @@ func (r *Reporter) Start(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reporter) appendUsage(entry protocol.UsageLogEntry) error {
-	if !r.beginUsageCallback() {
-		return ErrReporterClosing
-	}
-	defer r.finishUsageCallback()
+// appendUsage 补齐时间戳并接收模型用量。
+func (r *Reporter) appendUsage(ctx context.Context, entry protocol.UsageLogEntry) error {
+	// 1. 补齐时间戳并将本次用量交给共同的发布入口。
 	if entry.Timestamp == 0 {
 		entry.Timestamp = time.Now().Unix()
 	}
-	r.store.AppendReported([]protocol.ReportedUsage{{LLM: &entry}})
-	r.uploader.Kick()
-	return nil
+	return r.publishUsage(ctx, protocol.ReportedUsage{LLM: &entry})
 }
 
-// EnqueueAPI joins Generic API records to the same closing barrier, pending
-// store, retry path and final snapshot used by LLM usage.
+// EnqueueAPI 补齐时间戳并接收通用 API 用量。
 func (r *Reporter) EnqueueAPI(entry protocol.APIUsageEntry) error {
+	// 1. 补齐时间戳并将本次用量交给共同的发布入口。
 	if r == nil {
 		return ErrReporterNotStarted
 	}
-	r.mu.Lock()
-	if !r.started || !r.running {
-		r.mu.Unlock()
-		return ErrReporterNotStarted
+	if entry.Timestamp == 0 {
+		entry.Timestamp = time.Now().Unix()
 	}
+	return r.publishUsage(context.Background(), protocol.ReportedUsage{API: &entry})
+}
+
+// publishUsage 登记正在写入的用量，写入失败时记录丢弃。
+func (r *Reporter) publishUsage(ctx context.Context, usage protocol.ReportedUsage) error {
+	// 1. 登记已接收的回调，关停后不接收新写入。
+	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
 		return ErrReporterClosing
+	}
+	if usage.IsAPI() && !r.running {
+		r.mu.Unlock()
+		return ErrReporterNotStarted
 	}
 	r.usageCallbacks++
 	r.mu.Unlock()
 	defer r.finishUsageCallback()
-	if entry.Timestamp == 0 {
-		entry.Timestamp = time.Now().Unix()
+
+	// 2. 写入文件流；打开流失败时仅记录丢弃。
+	if r.stream != nil {
+		return r.stream.Publish(context.WithoutCancel(ctx), usage)
 	}
-	r.store.AppendReported([]protocol.ReportedUsage{{API: &entry}})
-	r.uploader.Kick()
+	dropped := r.droppedWithoutStream.Add(1)
+	if usage.IsAPI() && r.uploader.cfg.Metrics != nil {
+		r.uploader.cfg.Metrics.AddUsageDropped(1)
+	}
+	r.logger.Warn("usage entry dropped, jetstream unavailable", zap.String("request_id", usage.RequestID()), zap.Uint64("dropped", dropped))
 	return nil
 }
 
+// AcceptsAPIUsage 是否仍接收通用 API 用量？
 func (r *Reporter) AcceptsAPIUsage() bool {
+	// 1. 检查用量入口是否已启动且尚未关闭。
 	if r == nil {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.started && r.running && !r.closing
-}
-
-func (r *Reporter) beginUsageCallback() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closing {
-		return false
-	}
-	r.usageCallbacks++
-	return true
+	return r.running && !r.closing
 }
 
 func (r *Reporter) finishUsageCallback() {
 	r.mu.Lock()
-	if r.usageCallbacks > 0 {
-		r.usageCallbacks--
-	}
+	r.usageCallbacks--
 	notify := r.usageCallbacks == 0
 	r.mu.Unlock()
 	if notify {
@@ -212,58 +216,64 @@ func (r *Reporter) finishStart(done chan struct{}, err error) {
 	close(done)
 }
 
+// Stop 停止拉取和上传用量。
 func (r *Reporter) Stop() {
+	// 1. 停止拉取并取消当前上传。
 	r.mu.Lock()
-	cancel := r.cancel
-	r.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer r.mu.Unlock()
+	if r.stopPulling != nil {
+		r.stopPulling()
+	}
+	if r.cancelUpload != nil {
+		r.cancelUpload()
 	}
 }
 
+// Close 停止接收用量，等已接收的写入和上传收尾，再关闭文件流。
 func (r *Reporter) Close(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("reporter: nil close context")
 	}
 	r.closeOnce.Do(func() {
+		// 1. 关闭用量入口，取消模型用量订阅。
 		r.mu.Lock()
 		r.closing = true
-		started := r.started
 		startDone := r.startDone
 		sub := r.usageSub
-		cancel := r.cancel
 		r.mu.Unlock()
 		if sub != nil {
 			_ = sub.Unsubscribe()
 		}
-		if cancel != nil {
-			cancel()
-		}
 		go func() {
-			if started {
+			// 2. 停止拉取，等待已接收的写入，并给当前批留出有限的上传时间。
+			if startDone != nil {
 				<-startDone
 			}
-			r.mu.Lock()
-			running := r.running
-			sub := r.usageSub
-			cancel := r.cancel
-			r.mu.Unlock()
-			if sub != nil {
-				_ = sub.Unsubscribe()
+			if r.stopPulling != nil {
+				r.stopPulling()
 			}
-			if cancel != nil {
-				cancel()
+			if r.cancelUpload != nil {
+				uploadDeadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+				stop := context.AfterFunc(uploadDeadline, r.cancelUpload)
+				defer func() {
+					stop()
+					cancel()
+					r.cancelUpload()
+				}()
 			}
 			r.waitUsageCallbacks()
-			if running {
-				<-r.uploader.DrainDone()
-			}
-			r.uploader.FinalDrain(ctx)
 			r.workers.Wait()
+
+			// 3. 关闭 HTTP 空闲连接和本地文件流。
 			r.uploader.CloseIdleConnections()
-			r.doneOnce.Do(func() { close(r.done) })
+			if r.stream != nil {
+				r.stream.Close()
+			}
+			close(r.done)
 		}()
 	})
+
+	// 4. 等待资源关闭，或将关停超时返回给调用方。
 	select {
 	case <-r.done:
 		return nil
@@ -272,12 +282,8 @@ func (r *Reporter) Close(ctx context.Context) error {
 	}
 }
 
+// Done 返回上报器关闭完成的通知。
 func (r *Reporter) Done() <-chan struct{} { return r.done }
-
-func (r *Reporter) runWorker(run func()) {
-	defer r.activeWorkers.Add(-1)
-	run()
-}
 
 func (r *Reporter) ResourceCount() int64 { return r.activeWorkers.Load() }
 
@@ -286,22 +292,31 @@ func (r *Reporter) ResourceCounts() app.ResourceCounts {
 	usageCallbacks := r.usageCallbacks
 	r.mu.Unlock()
 	counts := app.ResourceCounts{ReporterWorkers: r.activeWorkers.Load(), Inflight: int64(usageCallbacks)}
-	if r.uploader != nil {
-		counts.Inflight += int64(r.uploader.InflightCount())
+	if r.stream != nil {
+		r.stream.deliveryMu.Lock()
+		counts.Inflight += int64(len(r.stream.inflight))
+		r.stream.deliveryMu.Unlock()
 	}
 	return counts
 }
 
-// SetClient 保留以满足 app.Reporter(server.setClient 仍调用);数据面已不走 ws,no-op。
+// SetClient 保留以满足 app.Reporter，上传不使用 WebSocket。
 func (r *Reporter) SetClient(_ app.WSClient) {}
 
-// PendingCount 是心跳上报的 pending_usage 口径:store 已覆盖主队列在飞条目,
-// 再加旁路重试队列和已从旁路摘出的 retry inflight。
+// PendingCount 读取心跳所需的未确认用量数。
 func (r *Reporter) PendingCount() int {
-	return r.store.Len() + r.uploader.RetryLen() + r.uploader.retryInflightCount()
+	// 1. 读取单个流的汇总，流不可用时返回 0。
+	if r.stream == nil {
+		return 0
+	}
+	count, err := r.stream.PendingCount(context.Background())
+	if err != nil {
+		r.logger.Warn("read pending usage failed", zap.Error(err))
+	}
+	return count
 }
 
-// QueueItemSnapshot 是旁路重试队列里一条记录的管理看板视图(见 QueueSnapshot.Items)。
+// QueueItemSnapshot 是待重试用量的管理看板视图(见 QueueSnapshot.Items)。
 type QueueItemSnapshot struct {
 	RequestID    string `json:"request_id"`
 	QueueID      string `json:"queue_id"`
@@ -312,20 +327,20 @@ type QueueItemSnapshot struct {
 	NextAt       int64  `json:"next_at"` // unix 秒
 }
 
-// QueueSnapshot 是 usage 投递两级队列(主队列 store + 旁路 retry)的管理看板快照。
+// QueueSnapshot 是 文件流的用量投递看板快照。
 type QueueSnapshot struct {
 	StoreLen      int                 `json:"store_len"`
 	StoreBytes    int                 `json:"store_bytes"`
 	RetryLen      int                 `json:"retry_len"`
 	RetryBytes    int                 `json:"retry_bytes"`
-	OldestTs      int64               `json:"oldest_ts"`       // 两队列最老 entry.Timestamp,0=空
+	OldestTs      int64               `json:"oldest_ts"`       // 最早入队时间，0=空
 	LastSuccessAt int64               `json:"last_success_at"` // 0=从未
 	LastError     string              `json:"last_error"`
 	Inflight      int                 `json:"inflight"`
 	StoreDropped  uint64              `json:"store_dropped"`
 	RetryDropped  uint64              `json:"retry_dropped"`
 	TraceSlimmed  uint64              `json:"trace_slimmed"`
-	Items         []QueueItemSnapshot `json:"items"` // 旁路 top50 按 bytes 降序
+	Items         []QueueItemSnapshot `json:"items"` // 待重试用量按字节降序的前 50 条
 }
 
 // minNonZero 返回两个"0 表示空/不适用"的时间戳里较早的那个非零值——两者都是 0
@@ -343,47 +358,31 @@ func minNonZero(a, b int64) int64 {
 	}
 }
 
-// QueueSnapshot 汇总主队列(store)和旁路重试队列(uploader.retry)的管理看板视图。
-// Items 的 DegradeLevel 是"报告口径":L1(DegradeSlimBody)只在发送时现算、不落
-// retryItem.degrade 字段,这里按同样的门槛(attempts>=slimBodyAfter() 且 bytes
-// 超过 slimThresholdBytes)派生出来,让管理端能看到即将被瘦身的条目(spec §7.1)。
-func (r *Reporter) QueueSnapshot() QueueSnapshot {
-	u := r.uploader
-	snap := QueueSnapshot{
-		StoreLen: r.store.Len(), StoreBytes: r.store.Bytes(),
-		RetryLen: u.retry.Len(), RetryBytes: u.retry.totalBytes(),
-		LastSuccessAt: u.LastSuccessAt(), LastError: u.LastError(),
-		Inflight: u.InflightCount(), RetryDropped: u.retry.Dropped(), TraceSlimmed: u.TraceSlimmed(),
+// QueueSnapshot 将文件流汇总与 HTTP 上传状态交给看板。
+func (r *Reporter) QueueSnapshot(ctx context.Context) (QueueSnapshot, error) {
+	// 1. 读取文件流中的待发、待重试和在飞用量。
+	if r.stream == nil {
+		return QueueSnapshot{}, errors.New("usage stream unavailable")
 	}
-	if dropped, ok := r.store.(interface{ Dropped() uint64 }); ok {
-		snap.StoreDropped = dropped.Dropped()
+	snapshot, err := r.stream.QueueSnapshot(ctx)
+	if err != nil {
+		return QueueSnapshot{}, err
 	}
-	snap.OldestTs = minNonZero(r.store.OldestTimestamp(), u.retry.oldestTimestamp())
-	slimAfter := u.slimBodyAfter()
-	for _, it := range u.retry.snapshotTop(50) {
-		level := it.degrade
-		if level == DegradeNone && it.attempts >= slimAfter && it.bytes > slimThresholdBytes {
-			level = DegradeSlimBody // L1 发送时现算不落条目,报告口径派生(spec §7.1)
-		}
-		nextAt := int64(0)
-		if !it.nextAt.IsZero() {
-			nextAt = it.nextAt.Unix() // 0 = 立即可重试(retry_now 清过),与 last_success_at/oldest_ts 的 0=N/A 口径一致
-		}
-		usageType := "llm"
-		if it.entry.IsAPI() {
-			usageType = "api"
-		}
-		snap.Items = append(snap.Items, QueueItemSnapshot{
-			RequestID: it.entry.RequestID(), QueueID: it.entry.QueueID(), UsageType: usageType,
-			Bytes: it.bytes, Attempts: it.attempts,
-			DegradeLevel: level, NextAt: nextAt})
-	}
-	return snap
+
+	// 2. 合入最近的 HTTP 上传结果。
+	snapshot.LastSuccessAt = r.uploader.LastSuccessAt()
+	snapshot.LastError = r.uploader.LastError()
+	return snapshot, nil
 }
 
-// queueOpFn 是一种旁路队列管理操作的实现;queueOps 是分发表(策略表替代
-// if-else 链),QueueOp 的主分发只有一行查表+调用。
-type queueOpFn func(r *Reporter, ids []string, level int) (int, error)
+// QueueOp 执行看板指定的重试、裁剪或删除。
+func (r *Reporter) QueueOp(ctx context.Context, op string, targets QueueOpTargets, level int) (int, error) {
+	// 1. 只操作当前打开的文件流。
+	if r.stream == nil {
+		return 0, errors.New("usage stream unavailable")
+	}
+	return r.stream.QueueOp(ctx, op, targets, level)
+}
 
 type QueueOpTargets struct {
 	QueueIDs   []string
@@ -410,39 +409,4 @@ func (targets QueueOpTargets) typedQueueIDs() []string {
 		appendID("llm:" + requestID)
 	}
 	return ids
-}
-
-var queueOps = map[string]queueOpFn{
-	"retry_now": func(r *Reporter, ids []string, _ int) (int, error) {
-		n := r.uploader.retry.retryNow(ids)
-		r.uploader.Kick()
-		return n, nil
-	},
-	"degrade": func(r *Reporter, ids []string, level int) (int, error) {
-		if level != DegradeStripTrace && level != DegradeBillingOnly {
-			return 0, fmt.Errorf("invalid degrade level %d", level)
-		}
-		return r.uploader.retry.degrade(ids, level), nil
-	},
-	"drop": func(r *Reporter, ids []string, _ int) (int, error) {
-		if len(ids) == 0 {
-			return 0, fmt.Errorf("drop requires explicit queue_ids or request_ids")
-		}
-		n := r.uploader.retry.remove(ids)
-		// 人工丢弃 = 计费数据真丢,agent 侧留痕(master 侧另有审计,双端可对账)
-		r.logger.Error("usage entries dropped by operator",
-			zap.Strings("queue_ids", ids), zap.Int("removed", n))
-		return n, nil
-	},
-}
-
-// QueueOp 分发一次管理端旁路队列操作。QueueIDs 精确匹配 typed identity；
-// RequestIDs 始终作为 legacy LLM request ID 加 llm: 前缀。两者都 nil 时保留
-// retry-all 语义，显式空 slice 则匹配零条。
-func (r *Reporter) QueueOp(op string, targets QueueOpTargets, level int) (int, error) {
-	fn, ok := queueOps[op]
-	if !ok {
-		return 0, fmt.Errorf("unknown queue op %q", op)
-	}
-	return fn(r, targets.typedQueueIDs(), level)
 }

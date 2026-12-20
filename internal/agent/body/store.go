@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	appkg "github.com/VaalaCat/ai-gateway/internal/pkg/app"
 )
@@ -26,7 +25,6 @@ const (
 	DefaultMemoryThreshold int64 = 1 << 20
 	DefaultHardLimit       int64 = 64 << 20
 	bodyFilePrefix               = "ai-gateway-body-v1-"
-	defaultStaleAfter            = 24 * time.Hour
 )
 
 type captureError struct {
@@ -47,10 +45,8 @@ func (e *captureError) Code() string          { return e.kind.Error() }
 func (e *captureError) BodyErrorCode() string { return e.kind.Error() }
 
 type StoreOptions struct {
-	Directory  string
-	OwnerID    string
-	StaleAfter time.Duration
-	Now        func() time.Time
+	Directory string
+	OwnerID   string
 }
 
 type Store struct {
@@ -63,8 +59,6 @@ type Store struct {
 	changed    chan struct{}
 	directory  string
 	ownerID    string
-	staleAfter time.Duration
-	now        func() time.Time
 	openFile   func(string) (io.ReadCloser, error)
 	removeFile func(string) error
 	closeSpill func(*os.File) error
@@ -93,22 +87,12 @@ func NewStore(opts StoreOptions) (*Store, error) {
 	if err := os.Chmod(opts.Directory, 0o700); err != nil {
 		return nil, fmt.Errorf("secure body store directory: %w", err)
 	}
-	staleAfter := opts.StaleAfter
-	if staleAfter <= 0 {
-		staleAfter = defaultStaleAfter
-	}
-	now := opts.Now
-	if now == nil {
-		now = time.Now
-	}
 	return &Store{
 		bodies:     make(map[*replayBody]struct{}),
 		done:       make(chan struct{}),
 		changed:    make(chan struct{}, 1),
 		directory:  filepath.Clean(opts.Directory),
 		ownerID:    ownerID,
-		staleAfter: staleAfter,
-		now:        now,
 		openFile:   func(path string) (io.ReadCloser, error) { return os.Open(path) },
 		removeFile: os.Remove,
 		closeSpill: func(file *os.File) error { return file.Close() },
@@ -250,7 +234,9 @@ func (s *Store) startCaptureSpill(memory *bytes.Buffer) (*replayBody, error) {
 	return body, nil
 }
 
+// Scavenge 清理独占目录中由之前进程留下的请求体文件。
 func (s *Store) Scavenge(ctx context.Context) error {
+	// 1. 列出目录中的条目。
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -258,13 +244,13 @@ func (s *Store) Scavenge(ctx context.Context) error {
 	if err != nil {
 		return storeFailure(err)
 	}
+	// 2. 删除本实例目录内文件名匹配的请求体普通文件。
 	var scavengeErr error
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ownerID, ok := parseBodyFileName(entry.Name())
-		if !ok || ownerID == s.ownerID || entry.Type()&os.ModeSymlink != 0 {
+		if _, ok := parseBodyFileName(entry.Name()); !ok || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		path := filepath.Join(s.directory, entry.Name())
@@ -275,7 +261,7 @@ func (s *Store) Scavenge(ctx context.Context) error {
 			}
 			continue
 		}
-		if !info.Mode().IsRegular() || s.now().Sub(info.ModTime()) < s.staleAfter {
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		if err := ctx.Err(); err != nil {

@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -11,11 +12,15 @@ import (
 	"go.uber.org/zap"
 )
 
-func newTestReporter(t *testing.T) (*reporter.Reporter, *reporter.MemPendingUsageStore) {
+func newTestReporter(t *testing.T) (*reporter.Reporter, *reporter.UsageStream) {
 	t.Helper()
-	store := reporter.NewMemPendingUsageStore(100, zap.NewNop())
+	stream, err := reporter.OpenUsageStream(t.TempDir(), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stream.Close)
 	up, err := reporter.NewUsageUploader(reporter.UploaderConfig{
-		Store:         store,
+		Stream:        stream,
 		MasterURL:     "http://127.0.0.1:1", // Invalid URL; not used in these tests
 		AgentID:       "agent-t",
 		Secret:        "sec-t",
@@ -28,11 +33,13 @@ func newTestReporter(t *testing.T) (*reporter.Reporter, *reporter.MemPendingUsag
 		t.Fatal(err)
 	}
 	bus := eventbus.NewMemoryBus()
-	return reporter.New(bus, zap.NewNop(), store, up, nil), store
+	rep := reporter.New(bus, zap.NewNop(), stream, up)
+	t.Cleanup(func() { _ = rep.Close(context.Background()) })
+	return rep, stream
 }
 
 func TestHandleUsageQueue_ReporterNil(t *testing.T) {
-	_, err := HandleUsageQueue(nil)
+	_, err := HandleUsageQueue(t.Context(), nil)
 	if err == nil {
 		t.Fatal("want error when reporter is nil")
 	}
@@ -41,8 +48,31 @@ func TestHandleUsageQueue_ReporterNil(t *testing.T) {
 	}
 }
 
+func TestHandleUsageQueueWithoutStream(t *testing.T) {
+	logger := zap.NewNop()
+	uploader, err := reporter.NewUsageUploader(reporter.UploaderConfig{
+		MasterURL: "http://127.0.0.1:1",
+		Logger:    logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := reporter.New(eventbus.NewMemoryBus(), logger, nil, uploader)
+	t.Cleanup(func() { _ = rep.Close(context.Background()) })
+	if err := rep.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.AcceptsAPIUsage() {
+		t.Fatal("forwarding must remain enabled without a usage stream")
+	}
+	_, opErr := HandleUsageQueueOp(t.Context(), rep, json.RawMessage(`{"op":"retry_now"}`))
+	if got, err := HandleUsageQueue(t.Context(), rep); err == nil || opErr == nil || err.Error() != opErr.Error() {
+		t.Fatalf("QueueSnapshot = %v (%v), want same unavailable error as QueueOp (%v)", got, err, opErr)
+	}
+}
+
 func TestHandleUsageQueueOp_ReporterNil(t *testing.T) {
-	_, err := HandleUsageQueueOp(nil, json.RawMessage("{}"))
+	_, err := HandleUsageQueueOp(t.Context(), nil, json.RawMessage("{}"))
 	if err == nil {
 		t.Fatal("want error when reporter is nil")
 	}
@@ -53,17 +83,19 @@ func TestHandleUsageQueueOp_ReporterNil(t *testing.T) {
 
 func TestHandleUsageQueueOp_InvalidParams(t *testing.T) {
 	r, _ := newTestReporter(t)
-	_, err := HandleUsageQueueOp(r, json.RawMessage("not-json"))
+	_, err := HandleUsageQueueOp(t.Context(), r, json.RawMessage("not-json"))
 	if err == nil {
 		t.Fatal("want error for invalid JSON params")
 	}
 }
 
 func TestHandleUsageQueue_HappyPath(t *testing.T) {
-	r, store := newTestReporter(t)
-	store.Append([]protocol.UsageLogEntry{{RequestID: "e1", Timestamp: 100}})
+	r, stream := newTestReporter(t)
+	if err := stream.Publish(t.Context(), protocol.ReportedUsage{LLM: &protocol.UsageLogEntry{RequestID: "e1", Timestamp: 100}}); err != nil {
+		t.Fatal(err)
+	}
 
-	snap, err := HandleUsageQueue(r)
+	snap, err := HandleUsageQueue(t.Context(), r)
 	if err != nil {
 		t.Fatalf("HandleUsageQueue error: %v", err)
 	}
@@ -76,25 +108,47 @@ func TestHandleUsageQueue_HappyPath(t *testing.T) {
 	}
 }
 
-func TestHandleUsageQueueOp_HappyPath(t *testing.T) {
-	r, _ := newTestReporter(t)
-	params := UsageQueueOpParams{Op: "retry_now", QueueIDs: []string{}, RequestIDs: nil, Level: 0}
-	paramsJSON, _ := json.Marshal(params)
-	var decoded UsageQueueOpParams
-	if err := json.Unmarshal(paramsJSON, &decoded); err != nil || decoded.QueueIDs == nil {
-		t.Fatalf("explicit empty queue_ids lost across JSON: decoded=%+v err=%v", decoded, err)
+func TestHandleUsageQueueOpTypedTargets(t *testing.T) {
+	// 1. 两类用量共享同一个业务 ID，均已进入退避。
+	r, stream := newTestReporter(t)
+	for _, usage := range []protocol.ReportedUsage{
+		{LLM: &protocol.UsageLogEntry{RequestID: "shared"}},
+		{API: &protocol.APIUsageEntry{RequestID: "shared"}},
+	} {
+		if err := stream.Publish(t.Context(), usage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliveries, err := stream.Fetch(t.Context())
+	if err != nil || len(deliveries) != 2 {
+		t.Fatalf("fetch %d deliveries: %v", len(deliveries), err)
+	}
+	for _, delivery := range deliveries {
+		if err := delivery.Nak(time.Hour); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	res, err := HandleUsageQueueOp(r, paramsJSON)
-	if err != nil {
-		t.Fatalf("HandleUsageQueueOp error: %v", err)
+	// 2. 空列表不操作、旧 ID 只删 LLM、不传 ID 重投剩下的 API。
+	steps := []struct {
+		params string
+		want   int
+	}{
+		{`{"op":"retry_now","queue_ids":[]}`, 0},
+		{`{"op":"drop","request_ids":["shared"]}`, 1},
+		{`{"op":"retry_now"}`, 1},
 	}
-	opRes, ok := res.(UsageQueueOpResult)
-	if !ok {
-		t.Fatalf("want UsageQueueOpResult, got %T", res)
+	for _, step := range steps {
+		got, err := HandleUsageQueueOp(t.Context(), r, json.RawMessage(step.params))
+		if err != nil || got != (UsageQueueOpResult{Affected: step.want}) {
+			t.Fatalf("%s: got %+v (%v), want affected=%d", step.params, got, err, step.want)
+		}
 	}
-	// Empty retry queue, retry_now affects 0 items
-	if opRes.Affected != 0 {
-		t.Fatalf("Affected = %d, want 0 (empty queue)", opRes.Affected)
+	redeliveries, err := stream.Fetch(t.Context())
+	if err != nil || len(redeliveries) != 1 || redeliveries[0].Usage.QueueID() != "api:shared" {
+		t.Fatalf("redelivery = %+v (%v), want only api:shared", redeliveries, err)
+	}
+	if err := redeliveries[0].Ack(); err != nil {
+		t.Fatal(err)
 	}
 }

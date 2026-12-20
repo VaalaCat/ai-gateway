@@ -971,3 +971,45 @@ func TestValidateMaster_RejectsEmptyAdminPassword(t *testing.T) {
 		t.Errorf("error should mention 'admin_password', got: %v", err)
 	}
 }
+
+func TestUsageTakeoverConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		yaml     string
+		instance string
+		wait     int
+	}{
+		{name: "default", wait: 300},
+		{name: "zero", yaml: "  takeover_wait_seconds: 0", wait: 300},
+		{name: "negative", yaml: "  takeover_wait_seconds: -1", wait: 300},
+		{name: "override", yaml: "  instance_name: pod-a\n  takeover_wait_seconds: 12", instance: "pod-a", wait: 12},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 独立 agent 和 master 读取同一份配置。
+			path := writeTempYAML(t, `master:
+  jwt_secret: a-test-secret-longer-than-32-bytes
+  admin_password: secure-password-123
+agent:
+  master_url: http://localhost:8140
+  enrollment_token: test-token
+`+tt.yaml)
+			master, err := LoadMaster(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent, err := LoadAgent(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, cfg := range []AgentConfig{master.Agent, agent.Agent} {
+				if cfg.InstanceName != tt.instance || cfg.TakeoverWaitSeconds != tt.wait {
+					t.Fatalf("instance = %q, wait = %d", cfg.InstanceName, cfg.TakeoverWaitSeconds)
+				}
+			}
+		})
+	}
+	// 2. 直接构造的配置也使用默认等待时间。
+	if got := (&AgentRuntimeConfig{}).ToAgentRuntimeConfig().Agent.TakeoverWaitSeconds; got != 300 {
+		t.Fatalf("default wait = %d, want 300", got)
+	}
+}

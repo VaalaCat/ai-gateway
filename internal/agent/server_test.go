@@ -804,7 +804,7 @@ func TestNewEmbeddedTypedNilConfigClosesProvidedStore(t *testing.T) {
 
 func TestNewEmbeddedBodyStoreFailureClosesProvidedStore(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "request-bodies"), []byte("block directory creation"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "usage"), []byte("block directory creation"), 0o600))
 	cfg := &config.AgentRuntimeConfig{Agent: config.AgentConfig{
 		MasterURL: "http://localhost:9999", CredentialsFile: filepath.Join(dir, "credentials.json"),
 	}}
@@ -1221,11 +1221,22 @@ func TestStandaloneAndEmbeddedOwnRequestBodyStores(t *testing.T) {
 					CredentialsFile: filepath.Join(dir, "agent_credentials.json"),
 				},
 			}
+			// 1. 模拟上一次进程刚留下请求体后退出。
+			hostname, err := os.Hostname()
+			require.NoError(t, err)
+			requestBodyDir := filepath.Join(dir, "usage", hostname, "request-bodies")
+			require.NoError(t, os.MkdirAll(requestBodyDir, 0o700))
+			previous := filepath.Join(requestBodyDir, "ai-gateway-body-v1-previous-owner-123.tmp")
+			require.NoError(t, os.WriteFile(previous, []byte("previous body"), 0o600))
+
+			// 2. 启动后旧请求体已清掉，新的请求体仍由当前实例持有。
 			srv, err := tt.new(cfg, zap.NewNop())
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+			_, err = os.Stat(previous)
+			require.ErrorIs(t, err, os.ErrNotExist)
 			if srv.BodyStore == nil {
 				t.Fatal("Server BodyStore is nil")
 			}
@@ -1244,7 +1255,6 @@ func TestStandaloneAndEmbeddedOwnRequestBodyStores(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			requestBodyDir := filepath.Join(filepath.Dir(cfg.Agent.CredentialsFile), "request-bodies")
 			entries, err := os.ReadDir(requestBodyDir)
 			if err != nil {
 				t.Fatal(err)
@@ -1300,7 +1310,7 @@ func TestShutdownClosesBodyStoreEvenWhenHTTPServerExists(t *testing.T) {
 	default:
 		t.Fatal("BodyStore.Done remains open after shutdown retry")
 	}
-	entries, err := os.ReadDir(filepath.Join(dir, "request-bodies"))
+	entries, err := os.ReadDir(filepath.Join(srv.usageDir(), "request-bodies"))
 	if err != nil {
 		t.Fatal(err)
 	}

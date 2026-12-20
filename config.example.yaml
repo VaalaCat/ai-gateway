@@ -38,6 +38,10 @@ agent:
   master_url: "http://127.0.0.1:8140"
   enrollment_token: ""
   credentials_file: "./data/agent_credentials.json"
+  # 默认使用主机名；共用凭据目录的并存实例必须使用不同的名称，不能以 .copy 结尾。
+  instance_name: ""
+  # 扫描间隔和接管旧用量目录前的空闲时间（秒），非正数使用默认值 300。
+  takeover_wait_seconds: 300
   # Local entity cache (token / user / routing / private channel). Omit to use defaults.
   cache:
     token_capacity: 20000

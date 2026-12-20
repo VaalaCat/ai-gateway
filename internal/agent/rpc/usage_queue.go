@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -18,18 +19,18 @@ type UsageQueueOpResult struct {
 	Affected int `json:"affected"`
 }
 
-// HandleUsageQueue 返回 usage 投递两级队列(主队列+旁路重试队列)的只读快照,
-// 供 master 侧管理看板聚合展示(Task 10)。
-func HandleUsageQueue(rep *reporter.Reporter) (any, error) {
+// HandleUsageQueue 读取用量投递看板数据。
+func HandleUsageQueue(ctx context.Context, rep *reporter.Reporter) (any, error) {
+	// 1. 读取当前用量流的汇总与重试明细。
 	if rep == nil {
 		return nil, fmt.Errorf("reporter not ready")
 	}
-	return rep.QueueSnapshot(), nil
+	return rep.QueueSnapshot(ctx)
 }
 
-// HandleUsageQueueOp 只做参数搬运:反序列化 params,委托给 Reporter.QueueOp——
-// retry_now/degrade/drop 的语义校验和分发全在 reporter 门面里。
-func HandleUsageQueueOp(rep *reporter.Reporter, params json.RawMessage) (any, error) {
+// HandleUsageQueueOp 解析看板参数并执行用量操作。
+func HandleUsageQueueOp(ctx context.Context, rep *reporter.Reporter, params json.RawMessage) (any, error) {
+	// 1. 解析操作和目标 ID。
 	if rep == nil {
 		return nil, fmt.Errorf("reporter not ready")
 	}
@@ -37,7 +38,9 @@ func HandleUsageQueueOp(rep *reporter.Reporter, params json.RawMessage) (any, er
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
 	}
-	n, err := rep.QueueOp(p.Op, reporter.QueueOpTargets{QueueIDs: p.QueueIDs, RequestIDs: p.RequestIDs}, p.Level)
+
+	// 2. 执行文件流操作并返回受影响的条数。
+	n, err := rep.QueueOp(ctx, p.Op, reporter.QueueOpTargets{QueueIDs: p.QueueIDs, RequestIDs: p.RequestIDs}, p.Level)
 	if err != nil {
 		return nil, err
 	}

@@ -131,12 +131,14 @@ func setupFullEnv(t *testing.T, agentID string, retryMax int) *testEnv {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
-	// Start reporter so usage events flow back to master via acked HTTP delivery
-	// (store → uploader → reporter, mirrors internal/agent/server.go:startReporter).
+	// 通过本地用量流和 HTTP 投递给 master。
 	const usageBatchMax = 100
-	pendingStore := reporter.NewMemPendingUsageStore(usageBatchMax*10, logger)
+	stream, err := reporter.OpenUsageStream(t.TempDir(), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
 	uploader, err := reporter.NewUsageUploader(reporter.UploaderConfig{
-		Store:         pendingStore,
+		Stream:        stream,
 		MasterURL:     masterTS.URL,
 		AgentID:       agentID,
 		Secret:        agentID + "-secret",
@@ -146,13 +148,17 @@ func setupFullEnv(t *testing.T, agentID string, retryMax int) *testEnv {
 		Logger:        logger,
 	})
 	if err != nil {
+		stream.Close()
 		cancel()
 		client.Close()
 		masterTS.Close()
 		t.Fatalf("new usage uploader: %v", err)
 	}
-	rep := reporter.New(agentBus, logger, pendingStore, uploader, nil)
-	rep.Start(ctx)
+	rep := reporter.New(agentBus, logger, stream, uploader)
+	t.Cleanup(func() { _ = rep.Close(context.Background()) })
+	if err := rep.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	pool := upstream.NewTransportPool(100, 10, 30*time.Second, upstream.KeepaliveConfig{Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 3})
 	relayCfg := &config.AgentRuntimeConfig{

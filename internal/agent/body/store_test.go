@@ -430,85 +430,86 @@ func TestStoreConcurrentCloseIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestStoreScavengeOnlyDeletesStaleOtherOwnerFiles(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "request-bodies")
-	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
+func TestStoreScavengeOnlyDeletesInstanceBodyFiles(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "usage")
+	dir := filepath.Join(root, "pod-a", "request-bodies")
+	sibling := filepath.Join(root, "pod-b", "request-bodies")
+	if err := os.MkdirAll(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	store, err := NewStore(StoreOptions{
-		Directory:  dir,
-		OwnerID:    "current-owner",
-		StaleAfter: 24 * time.Hour,
-		Now:        func() time.Time { return now },
+		Directory: dir,
+		OwnerID:   "current-owner",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
 
-	current := filepath.Join(dir, bodyFilePrefix+"current-owner-111.tmp")
-	stale := filepath.Join(dir, bodyFilePrefix+"crashed-owner-222.tmp")
-	fresh := filepath.Join(dir, bodyFilePrefix+"fresh-owner-333.tmp")
+	// 1. 准备本实例和兄弟实例的新旧文件，以及不该清理的路径。
+	siblingBody := filepath.Join(sibling, bodyFilePrefix+"previous-owner-111.tmp")
+	currentOld := filepath.Join(dir, bodyFilePrefix+"current-owner-111.tmp")
+	currentNew := filepath.Join(dir, bodyFilePrefix+"current-owner-222.tmp")
+	previousOld := filepath.Join(dir, bodyFilePrefix+"previous-owner-111.tmp")
+	previousNew := filepath.Join(dir, bodyFilePrefix+"previous-owner-222.tmp")
 	unrelated := filepath.Join(dir, "unrelated.tmp")
-	target := filepath.Join(dir, "symlink-target")
-	symlink := filepath.Join(dir, bodyFilePrefix+"crashed-owner-444.tmp")
-	for _, path := range []string{current, stale, fresh, unrelated, target} {
+	invalid := filepath.Join(dir, bodyFilePrefix+"previous-owner-@.tmp")
+	matchingDir := filepath.Join(dir, bodyFilePrefix+"previous-owner-333.tmp")
+	symlink := filepath.Join(dir, bodyFilePrefix+"previous-owner-444.tmp")
+	for _, path := range []string{currentOld, currentNew, previousOld, previousNew, unrelated, invalid, siblingBody} {
 		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink(target, symlink); err != nil {
+	if err := os.Mkdir(matchingDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	old := now.Add(-25 * time.Hour)
-	for _, path := range []string{current, stale, unrelated, target} {
+	if err := os.Symlink(unrelated, symlink); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-25 * time.Hour)
+	for _, path := range []string{currentOld, previousOld} {
 		if err := os.Chtimes(path, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
-	freshTime := now.Add(-time.Hour)
-	if err := os.Chtimes(fresh, freshTime, freshTime); err != nil {
-		t.Fatal(err)
-	}
 
-	if err := store.Scavenge(context.Background()); err != nil {
+	// 2. 清理本目录的普通请求体文件，不看 owner 和写入时间。
+	if err := store.Scavenge(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
-		t.Fatalf("stale crash file still exists: %v", err)
+	for _, path := range []string{currentOld, currentNew, previousOld, previousNew} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("Scavenge did not remove %s: %v", filepath.Base(path), err)
+		}
 	}
-	for _, path := range []string{current, fresh, unrelated, target, symlink} {
+	for _, path := range []string{siblingBody, unrelated, invalid, matchingDir, symlink} {
 		if _, err := os.Lstat(path); err != nil {
-			t.Fatalf("Scavenge removed protected path %s: %v", filepath.Base(path), err)
+			t.Errorf("Scavenge removed protected path %s: %v", filepath.Base(path), err)
 		}
 	}
 }
 
 func TestStoreScavengeHonorsCanceledContext(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "request-bodies")
-	now := time.Now()
 	store, err := NewStore(StoreOptions{
-		Directory:  dir,
-		OwnerID:    "current-owner",
-		StaleAfter: time.Hour,
-		Now:        func() time.Time { return now },
+		Directory: dir,
+		OwnerID:   "current-owner",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
-	stale := filepath.Join(dir, bodyFilePrefix+"crashed-owner-222.tmp")
-	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
+	previous := filepath.Join(dir, bodyFilePrefix+"previous-owner-222.tmp")
+	if err := os.WriteFile(previous, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := now.Add(-2 * time.Hour)
-	if err := os.Chtimes(stale, old, old); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := store.Scavenge(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Scavenge canceled error = %v, want context.Canceled", err)
 	}
-	if _, err := os.Stat(stale); err != nil {
+	if _, err := os.Stat(previous); err != nil {
 		t.Fatalf("canceled Scavenge removed file: %v", err)
 	}
 }
@@ -1076,12 +1077,9 @@ func TestCleanupFailurePublishesRetryStateBeforeSignalingAttempt(t *testing.T) {
 
 func TestStoreScavengeAggregatesAndSanitizesCleanupErrors(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "request-bodies")
-	now := time.Now()
 	store, err := NewStore(StoreOptions{
-		Directory:  dir,
-		OwnerID:    "current-owner",
-		StaleAfter: time.Hour,
-		Now:        func() time.Time { return now },
+		Directory: dir,
+		OwnerID:   "current-owner",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1093,10 +1091,6 @@ func TestStoreScavengeAggregatesAndSanitizesCleanupErrors(t *testing.T) {
 	}
 	for _, path := range paths {
 		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		old := now.Add(-2 * time.Hour)
-		if err := os.Chtimes(path, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}

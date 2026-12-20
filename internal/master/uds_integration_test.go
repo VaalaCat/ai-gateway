@@ -42,8 +42,8 @@ func runMasterOverUnix(t *testing.T, listen string) (*Server, func()) {
 		case <-ctx.Done():
 			t.Errorf("master Done remained open after UDS shutdown: %v", ctx.Err())
 		}
-		if _, err := os.Stat(filepath.Join("data", "request-bodies")); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("master test left package request-body directory: %v", err)
+		if _, err := os.Stat(filepath.Join("data", "usage")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("master test left package usage directory: %v", err)
 		}
 	}
 	return srv, cleanup

@@ -103,6 +103,21 @@ spec:
 
 ### 4.3 Deployment
 
+**外置 agent 和 master 内嵌的 agent 都可以在 Deployment 滚动升级时接管旧 Pod 的用量。** 新旧 Pod 需要同时挂载同一个持久化凭据目录；下例只运行一个长期副本，升级时短暂并存。用量接管不代表 master 已支持多副本高可用。
+
+- `agent.instance_name` 默认使用主机名（Kubernetes 中通常为 Pod 名）。并存进程必须各用不同的名字，只能是单层目录名，不能以 `.copy` 结尾。同一 Pod 重启后继续使用自己的目录。
+- 凭据目录下的 `usage/<实例名>/` 分别存放 `jetstream/` 和 `request-bodies/`。新实例只复制旧队列，PVC 要在正常用量之外再预留一份队列的空间（每份最多 1 GiB）。旧布局的两个目录不会自动迁移或清理。
+- 共用 `ReadWriteOnce` 卷时，用节点亲和性让新旧 Pod 落在同一节点，否则新 Pod 可能一直 Pending。外置 agent 跨节点共享数据可使用 `ReadWriteMany` 卷；不要把 SQLite WAL 放到跨节点网络文件系统上。
+- master 的 LLM 用量账本保留期不得短于队列的 72 小时。重复上报靠账本中的 `request_id` 去重；通用 API 用量只有内存去重，master 重启或记录被挤出后可能重复扣费。
+
+`agent.takeover_wait_seconds` 默认 300 秒。启动时扫描一次，之后每隔这段时间扫描一次。旧目录空闲超过这段时间才会被复制并补传，正常情况下最长接近两轮。master 不可用时继续退避重试，多个旧目录依次处理。复制或补传中断后，过期的 `.copy` 会被删除并从原目录重做。
+
+**限制：**
+
+- 修改时间不是存活信号。长时间没写入的活实例也可能被接管并删除目录，之后写入会失败，需重启。不要让多个长期副本共用同一用量目录树。
+- 复制期间仍在写入的少量用量可能丢失；若副本恢复成空流，整份积压都可能丢失。独立 agent 收到 SIGTERM 时不会主动排空，未确认的用量靠重投补传。
+- 外置 agent 共用同一份凭据时，master 只保留同一个 AgentID 最新的控制连接，新旧 Pod 会互相挤掉连接并重连。
+
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -111,6 +126,8 @@ metadata:
   namespace: ai-gateway
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
   selector:
     matchLabels:
       app: ai-gateway-master
@@ -256,6 +273,8 @@ data:
 ```
 
 ### 5.3 Deployment（外置 agent）
+
+下例的两个长期副本各用自己的 `emptyDir`，Pod 删除后无法接管积压。需要滚动升级补传时，按 4.3 节为每个长期副本单独部署一个 `replicas: 1` 的 Deployment，并把 `/data` 改为该 Deployment 新旧 Pod 共用的 PVC。
 
 ```yaml
 apiVersion: apps/v1

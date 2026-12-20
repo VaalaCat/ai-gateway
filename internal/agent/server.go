@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -44,7 +45,6 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/pkg/agentproxy"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	attemptwire "github.com/VaalaCat/ai-gateway/internal/pkg/attemptproxy"
-	"github.com/VaalaCat/ai-gateway/internal/pkg/deliveryqueue"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/diagnostics"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/eventbus"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/ginutil"
@@ -212,8 +212,7 @@ func New(cfg config.AgentRuntimeProvider, logger *zap.Logger, options ...Standal
 	// 避免 Store 在连接建立前因持有 nil client 而 Loader 不可用。
 	s.Store = cache.NewStore(&lazyWSClient{getClient: s.getClient}, runtimeCfg.Agent.Cache)
 	s.Store.SetLogger(s.Logger)
-	s.BodyStore, err = newRequestBodyStore(runtimeCfg, s.Logger)
-	if err != nil {
+	if err := s.initUsageDirectory(); err != nil {
 		return nil, err
 	}
 	s.DirectSessionPool = s.newDirectSessionPool()
@@ -502,9 +501,7 @@ func NewEmbedded(cfg config.AgentRuntimeProvider, logger *zap.Logger, creds *enr
 		closeEmbeddedStore(s.Store)
 		return nil, err
 	}
-	var err error
-	s.BodyStore, err = newRequestBodyStore(runtimeCfg, s.Logger)
-	if err != nil {
+	if err := s.initUsageDirectory(); err != nil {
 		closeEmbeddedStore(s.Store)
 		return nil, err
 	}
@@ -1078,6 +1075,9 @@ func (s *Server) prepareRuntime(ctx context.Context, startup *startupLease, publ
 	start(phaseBReady, func() { _ = s.RouteReporter.Run(ctx) })
 	start(phaseBReady, func() { syncer.RunPeriodicCheck(ctx) })
 	start(phaseBReady, func() { s.heartbeatLoop(ctx) })
+	start(phaseBReady, func() {
+		rep.RunUsageTakeover(ctx, s.usageDir(), time.Duration(s.Cfg.Agent.TakeoverWaitSeconds)*time.Second)
+	})
 	s.lifecycleMu.Unlock()
 	startup.Commit()
 	close(phaseAReady)
@@ -2058,11 +2058,11 @@ func (s *Server) registerControlHandlers(client app.WSClient, sessions ...*cache
 	client.OnNotification(consts.RPCAgentBreakers, func(context.Context, json.RawMessage) (any, error) {
 		return rpc.HandleBreakers(s.Breakers)
 	})
-	client.OnNotification(consts.RPCAgentUsageQueue, func(context.Context, json.RawMessage) (any, error) {
-		return rpc.HandleUsageQueue(s.Reporter)
+	client.OnNotification(consts.RPCAgentUsageQueue, func(ctx context.Context, _ json.RawMessage) (any, error) {
+		return rpc.HandleUsageQueue(ctx, s.Reporter)
 	})
-	client.OnNotification(consts.RPCAgentUsageQueueOp, func(_ context.Context, params json.RawMessage) (any, error) {
-		return rpc.HandleUsageQueueOp(s.Reporter, params)
+	client.OnNotification(consts.RPCAgentUsageQueueOp, func(ctx context.Context, params json.RawMessage) (any, error) {
+		return rpc.HandleUsageQueueOp(ctx, s.Reporter, params)
 	})
 	client.OnNotification(consts.RPCAgentLimiterUsage, func(context.Context, json.RawMessage) (any, error) {
 		var idx *cache.LimiterIndex
@@ -2329,16 +2329,39 @@ func (s *Server) buildRelayHandler(relayTimeout time.Duration) relayRuntime {
 	}
 }
 
-func newRequestBodyStore(cfg *config.AgentRuntimeConfig, logger *zap.Logger) (*bodypkg.Store, error) {
-	directory := filepath.Join(filepath.Dir(cfg.Agent.CredentialsFile), "request-bodies")
+// initUsageDirectory 确定实例名，创建并清理本实例的请求体目录。
+func (s *Server) initUsageDirectory() error {
+	// 1. 未指定实例名时使用主机名。
+	name := s.Cfg.Agent.InstanceName
+	if name == "" {
+		hostname, err := os.Hostname()
+		if err != nil {
+			return fmt.Errorf("get agent hostname: %w", err)
+		}
+		name = hostname
+	}
+	if !filepath.IsLocal(name) || name == "." || filepath.Base(name) != name || strings.HasSuffix(name, ".copy") {
+		return fmt.Errorf("invalid agent.instance_name: %q", name)
+	}
+	s.Cfg.Agent.InstanceName = name
+
+	// 2. 打开请求体目录，清理上次退出留下的文件。
+	directory := filepath.Join(s.usageDir(), "request-bodies")
 	store, err := bodypkg.NewStore(bodypkg.StoreOptions{Directory: directory})
 	if err != nil {
-		return nil, fmt.Errorf("create request body store: %w", err)
+		return fmt.Errorf("create request body store: %w", err)
 	}
-	if err := store.Scavenge(context.Background()); err != nil && logger != nil {
-		logger.Warn("request body stale cleanup failed", zap.Error(err))
+	if err := store.Scavenge(context.Background()); err != nil && s.Logger != nil {
+		s.Logger.Warn("request body stale cleanup failed", zap.Error(err))
 	}
-	return store, nil
+	s.BodyStore = store
+	return nil
+}
+
+// usageDir 返回本实例的用量目录。
+func (s *Server) usageDir() string {
+	// 1. 使用凭据目录下以实例名命名的子目录。
+	return filepath.Join(filepath.Dir(s.Cfg.Agent.CredentialsFile), "usage", s.Cfg.Agent.InstanceName)
 }
 
 // lazyWSClient 是 app.WSClient 的延迟代理。
@@ -2391,18 +2414,47 @@ func (l *lazyWSClient) ReadLoop() {
 
 var _ app.WSClient = (*lazyWSClient)(nil)
 
+// buildReporter 清理旧快照，打开本地用量流并装配上传器。
 func (s *Server) buildReporter() (*reporter.Reporter, error) {
-	store := reporter.NewMemPendingUsageStoreWithLimits(deliveryqueue.Limits{
-		MaxEntries: s.Cfg.Runtime.ReportBufferSize * 10,
-	}, s.Logger, s.GenericAPIMetrics)
+	// 1. 只移除凭据目录内的旧快照普通文件。
+	dir := filepath.Dir(s.Cfg.Agent.CredentialsFile)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.Logger.Warn("remove legacy usage backlog snapshot failed", zap.String("path", dir), zap.Error(err))
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "usage_backlog.snapshot.gz" && !strings.HasPrefix(name, ".usage_backlog.snapshot.gz.tmp-") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() {
+			err = os.Remove(path)
+			if err == nil {
+				s.Logger.Info("removed legacy usage backlog snapshot", zap.String("path", path))
+			}
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.Logger.Warn("remove legacy usage backlog snapshot failed", zap.String("path", path), zap.Error(err))
+		}
+	}
+
+	// 2. 打开文件流；失败时继续装配用量入口。
+	usageDir := s.usageDir()
+	stream, err := reporter.OpenUsageStream(usageDir, s.Logger, s.GenericAPIMetrics)
+	if err != nil {
+		s.Logger.Warn("open usage stream failed", zap.String("path", usageDir), zap.Error(err))
+	}
+
+	// 3. 绑定上传器与用量入口的同一个文件流。
 	uploader, err := reporter.NewUsageUploader(reporter.UploaderConfig{
-		Store:                    store,
+		Stream:                   stream,
 		MasterURL:                s.Cfg.Agent.MasterURL,
 		AgentID:                  s.Creds.AgentID,
 		Secret:                   s.Creds.Secret,
 		FlushInterval:            time.Duration(s.Cfg.Runtime.ReportFlushInterval) * time.Second,
 		BatchMax:                 s.Cfg.Runtime.ReportBufferSize,
-		RetryLimit:               s.Cfg.Runtime.ReportBufferSize * 10,
 		BackoffMaxSec:            func() int { return s.Store.Settings().UsageUploadBackoffMaxSec },
 		Concurrency:              func() int { return s.Store.Settings().UsageUploadConcurrency },
 		SlimBodyAfterAttempts:    func() int { return s.Store.Settings().UsageSlimBodyAfterAttempts },
@@ -2413,11 +2465,12 @@ func (s *Server) buildReporter() (*reporter.Reporter, error) {
 		Logger:                   s.Logger,
 	})
 	if err != nil {
+		if stream != nil {
+			stream.Close()
+		}
 		return nil, err
 	}
-	snapPath := filepath.Join(filepath.Dir(s.Cfg.Agent.CredentialsFile), "usage_backlog.snapshot.gz")
-	snap := &reporter.Snapshotter{Store: store, Uploader: uploader, Path: snapPath, Logger: s.Logger}
-	return reporter.New(s.Bus, s.Logger, store, uploader, snap), nil
+	return reporter.New(s.Bus, s.Logger, stream, uploader), nil
 }
 
 // heartbeatCaller 是 heartbeatTick 的最小依赖;*ws.Client 满足。

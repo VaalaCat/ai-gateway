@@ -38,3 +38,15 @@ func TestBuildEmbeddedAgentConfig_UnixMasterURL(t *testing.T) {
 		t.Errorf("unix Listen = %q", got.Agent.Listen)
 	}
 }
+
+func TestBuildEmbeddedAgentConfigUsageTakeover(t *testing.T) {
+	// 1. 内嵌 agent 使用 master 配置中的实例名和接管等待时间。
+	cfg := &config.MasterRuntimeConfig{Agent: config.AgentConfig{
+		InstanceName:        "pod-a",
+		TakeoverWaitSeconds: 12,
+	}}
+	embedded := buildEmbeddedAgentConfig(cfg, ":8140", "127.0.0.1:8140")
+	if embedded.Agent.InstanceName != "pod-a" || embedded.Agent.TakeoverWaitSeconds != 12 {
+		t.Fatalf("embedded agent usage config = %+v", embedded.Agent)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,6 +48,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type lifecycleDirectBody struct{}
@@ -1148,7 +1150,7 @@ func TestConstructorBodyStoreFailureDoesNotLeakDirectPool(t *testing.T) {
 			defer goleak.VerifyNone(t, options...)
 
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "request-bodies"), []byte("block directory creation"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "usage"), []byte("block directory creation"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			cfg := &config.AgentRuntimeConfig{Agent: config.AgentConfig{
@@ -1340,27 +1342,40 @@ func TestLifecycleShutdownDeadlineJoinsPendingReporter(t *testing.T) {
 	}))
 	defer master.Close()
 	defer close(releaseRequests)
-	store := reporter.NewMemPendingUsageStore(10, zap.NewNop())
+	stream, err := reporter.OpenUsageStream(t.TempDir(), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stream.Close)
 	uploader, err := reporter.NewUsageUploader(reporter.UploaderConfig{
-		Store: store, MasterURL: master.URL, AgentID: "agent-a", Secret: "secret",
+		Stream: stream, MasterURL: master.URL, AgentID: "agent-a", Secret: "secret",
 		FlushInterval: time.Hour, BatchMax: 10, BackoffMaxSec: func() int { return 1 }, Logger: zap.NewNop(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	bus := eventbus.NewMemoryBus()
-	rep := reporter.New(bus, zap.NewNop(), store, uploader, nil)
+	rep := reporter.New(bus, zap.NewNop(), stream, uploader)
+	t.Cleanup(func() { _ = rep.Close(context.Background()) })
 	srv := &Server{Reporter: rep}
 	root := srv.lifecycleContext()
-	rep.Start(root)
-	store.Append([]protocol.UsageLogEntry{{RequestID: "pending"}})
+	if err := rep.Start(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.PublishUsageCompleted(t.Context(), bus, protocol.UsageLogEntry{RequestID: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-requestEntered:
+	case <-time.After(time.Second):
+		t.Fatal("pending reporter request did not enter uploader")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	shutdownDone := make(chan error, 1)
 	go func() { shutdownDone <- srv.Shutdown(ctx) }()
-	<-requestEntered
 	if got := srv.ResourceCountsForTest().Inflight; got != 1 {
-		t.Fatalf("Inflight during reporter final drain = %d, want 1", got)
+		t.Fatalf("Inflight during reporter shutdown = %d, want 1", got)
 	}
 	if err := <-shutdownDone; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown = %v, want deadline exceeded", err)
@@ -1890,8 +1905,8 @@ func testRunDoesNotServeFirstUsageRequestBeforeStartupReady(
 	if got := srv.Reporter.PendingCount(); got != 1 {
 		t.Errorf("Reporter.PendingCount() = %d, want first request usage retained", got)
 	}
-	if got := srv.Reporter.QueueSnapshot(); got.StoreLen != 1 || got.RetryLen != 0 {
-		t.Errorf("first request usage queue = %+v, want one retained main-queue entry", got)
+	if got, err := srv.Reporter.QueueSnapshot(t.Context()); err != nil || got.Inflight != 1 || got.StoreLen != 0 || got.RetryLen != 0 {
+		t.Errorf("first request usage queue = %+v (%v), want one entry in flight", got, err)
 	}
 	releaseUsageUpload()
 
@@ -1997,4 +2012,103 @@ func requireServerLifecycleDone(t *testing.T, done <-chan struct{}) {
 	case <-time.After(time.Second):
 		t.Fatal("Server.Done did not close")
 	}
+}
+
+func TestReporterLegacyCleanup(t *testing.T) {
+	for _, readOnlyDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read_only=%t", readOnlyDir), func(t *testing.T) {
+			if readOnlyDir && os.Geteuid() == 0 {
+				t.Skip("root bypasses directory write permissions")
+			}
+			// 1. 放好损坏的快照、旧临时文件和不应清理的文件。
+			srv := newLifecycleEmbeddedServer(t)
+			defer srv.Shutdown(context.Background())
+			dir := filepath.Dir(srv.Cfg.Agent.CredentialsFile)
+			legacyNames := []string{"usage_backlog.snapshot.gz", ".usage_backlog.snapshot.gz.tmp-test"}
+			savedNames := []string{filepath.Base(srv.Cfg.Agent.CredentialsFile), "usage_backlog.snapshot.gz.bak", "master.db"}
+			for _, name := range append(legacyNames, savedNames...) {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("not a gzip"), 0o600))
+			}
+			legacyLink := filepath.Join(dir, ".usage_backlog.snapshot.gz.tmp-link")
+			require.NoError(t, os.Symlink(srv.Cfg.Agent.CredentialsFile, legacyLink))
+			legacyDir := filepath.Join(dir, ".usage_backlog.snapshot.gz.tmp-dir")
+			require.NoError(t, os.Mkdir(legacyDir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(legacyDir, "child"), []byte("keep"), 0o600))
+			require.NoError(t, os.Mkdir(filepath.Join(srv.usageDir(), "jetstream"), 0o700))
+			if readOnlyDir {
+				require.NoError(t, os.Chmod(dir, 0o500))
+				defer os.Chmod(dir, 0o700)
+			}
+			core, logs := observer.New(zap.InfoLevel)
+			srv.Logger = zap.New(core)
+
+			// 2. 通过生产构造路径清理并启动上报器。
+			rep, err := srv.buildReporter()
+			require.NoError(t, err)
+			defer rep.Close(context.Background())
+			require.NoError(t, rep.Start(t.Context()))
+			require.True(t, rep.AcceptsAPIUsage())
+			require.EqualValues(t, 1, rep.ResourceCount(), "existing JetStream directory is writable")
+			for _, name := range legacyNames {
+				_, err := os.Lstat(filepath.Join(dir, name))
+				if readOnlyDir {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, os.ErrNotExist)
+				}
+			}
+			if readOnlyDir {
+				require.Equal(t, 2, logs.FilterMessage("remove legacy usage backlog snapshot failed").Len())
+			} else {
+				require.Equal(t, 2, logs.FilterMessage("removed legacy usage backlog snapshot").Len())
+			}
+			for _, name := range savedNames {
+				contents, err := os.ReadFile(filepath.Join(dir, name))
+				require.NoError(t, err)
+				require.Equal(t, "not a gzip", string(contents))
+			}
+			require.FileExists(t, filepath.Join(legacyDir, "child"))
+			link, err := os.Readlink(legacyLink)
+			require.NoError(t, err)
+			require.Equal(t, srv.Cfg.Agent.CredentialsFile, link)
+		})
+	}
+}
+
+func TestUsageTakeoverStopsWithAgent(t *testing.T) {
+	// 1. 预置旧实例的积压，master 暂时拒收。
+	var attempts atomic.Int32
+	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/agents/usage" {
+			attempts.Add(1)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(master.Close)
+	srv := newLifecycleEmbeddedServer(t)
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	srv.Cfg.Agent.MasterURL = master.URL
+	dir := filepath.Join(filepath.Dir(srv.usageDir()), "previous")
+	stream, err := reporter.OpenUsageStream(dir, zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(stream.Close)
+	require.NoError(t, stream.Publish(t.Context(), protocol.ReportedUsage{LLM: &protocol.UsageLogEntry{RequestID: "previous"}}))
+	stream.Close()
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, old, old)
+	}))
+
+	// 2. 启动即接管，关闭时中断排空，两个目录都留给下次启动。
+	go srv.RunBackground(t.Context())
+	require.Eventually(t, func() bool { return attempts.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, srv.Shutdown(ctx))
+	require.Zero(t, srv.ResourceCountsForTest().LifecycleWorkers)
+	require.DirExists(t, dir)
+	require.DirExists(t, dir+".copy")
 }

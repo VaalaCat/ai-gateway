@@ -16,6 +16,7 @@ const (
 	insecureDefaultJWTSecret     = "change-me"
 	insecureDefaultAdminPassword = "admin123"
 	minJWTSecretLen              = 32
+	defaultTakeoverWaitSeconds   = 300
 )
 
 type Config struct {
@@ -51,6 +52,8 @@ type AgentAddress struct {
 }
 
 type AgentConfig struct {
+	InstanceName        string           `mapstructure:"instance_name"`
+	TakeoverWaitSeconds int              `mapstructure:"takeover_wait_seconds"`
 	Listen              string           `mapstructure:"listen"`     // ":8139" | "unix:/run/gw.sock" | "unix:@name"(abstract, Linux)
 	MasterURL           string           `mapstructure:"master_url"` // "http://host:port" | "unix:/run/gw.sock"(same-host UDS)
 	EnrollmentToken     string           `mapstructure:"enrollment_token"`
@@ -153,7 +156,7 @@ func (c *MasterRuntimeConfig) ToMasterRuntimeConfig() *MasterRuntimeConfig {
 	return &MasterRuntimeConfig{
 		LogLevel: normalizeDefault(c.LogLevel, "info"),
 		Master:   masterCfg,
-		Agent:    c.Agent,
+		Agent:    normalizeAgentConfig(c.Agent),
 		Runtime:  runtimeCfg,
 		Relay:    normalizeRelayConfig(c.Relay),
 		Metrics:  c.Metrics,
@@ -184,7 +187,7 @@ func (c *Config) ToMasterRuntimeConfig() *MasterRuntimeConfig {
 	return &MasterRuntimeConfig{
 		LogLevel: normalizeDefault(c.LogLevel, "info"),
 		Master:   masterCfg,
-		Agent:    c.Agent,
+		Agent:    normalizeAgentConfig(c.Agent),
 		Runtime:  runtimeCfg,
 		Relay:    normalizeRelayConfig(c.Relay),
 		Metrics:  c.Metrics,
@@ -196,7 +199,7 @@ func (c *AgentRuntimeConfig) ToAgentRuntimeConfig() *AgentRuntimeConfig {
 		return nil
 	}
 
-	agentCfg := c.Agent
+	agentCfg := normalizeAgentConfig(c.Agent)
 	agentCfg.Listen = normalizeDefault(agentCfg.Listen, ":8139")
 	agentCfg.CredentialsFile = normalizeDefault(agentCfg.CredentialsFile, "./data/agent_credentials.json")
 
@@ -216,7 +219,7 @@ func (c *Config) ToAgentRuntimeConfig() *AgentRuntimeConfig {
 		return nil
 	}
 
-	agentCfg := c.Agent
+	agentCfg := normalizeAgentConfig(c.Agent)
 	agentCfg.Listen = normalizeDefault(agentCfg.Listen, c.Listen)
 	agentCfg.Listen = normalizeDefault(agentCfg.Listen, ":8139")
 	agentCfg.CredentialsFile = normalizeDefault(agentCfg.CredentialsFile, "./data/agent_credentials.json")
@@ -245,6 +248,8 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("log_level", "info")
 	viper.SetDefault("master.enrollment_token_ttl", 3600)
 	viper.SetDefault("agent.listen", ":8139")
+	viper.SetDefault("agent.instance_name", "")
+	viper.SetDefault("agent.takeover_wait_seconds", defaultTakeoverWaitSeconds)
 	viper.SetDefault("agent.credentials_file", "./data/agent_credentials.json")
 	viper.SetDefault("agent.full_sync_interval", 300)
 	viper.SetDefault("agent.report_buffer_size", 1000)
@@ -280,6 +285,7 @@ func Load(path string) (*Config, error) {
 	if err := prepareMasterDatabaseConfig(&cfg.Master); err != nil {
 		return nil, err
 	}
+	cfg.Agent = normalizeAgentConfig(cfg.Agent)
 	return &cfg, nil
 }
 
@@ -348,6 +354,8 @@ func loadFileConfig(path string) (*FileConfig, error) {
 	v.SetDefault("master.admin_user", "admin")
 	v.SetDefault("master.proxy_url", "")
 	v.SetDefault("agent.listen", ":8139")
+	v.SetDefault("agent.instance_name", "")
+	v.SetDefault("agent.takeover_wait_seconds", defaultTakeoverWaitSeconds)
 	v.SetDefault("agent.credentials_file", "./data/agent_credentials.json")
 	v.SetDefault("agent.full_sync_interval", 300)
 	v.SetDefault("agent.report_buffer_size", 1000)
@@ -373,6 +381,7 @@ func loadFileConfig(path string) (*FileConfig, error) {
 	if err := v.UnmarshalExact(&cfg); err != nil {
 		return nil, normalizeFileConfigError(err)
 	}
+	cfg.Agent = normalizeAgentConfig(cfg.Agent)
 	return &cfg, nil
 }
 
@@ -734,6 +743,15 @@ func validateAgent(cfg *AgentRuntimeConfig) error {
 		return fmt.Errorf("agent.enrollment_token is required when credentials_file is missing or invalid")
 	}
 	return validateMetrics(cfg.Metrics, cfg.Agent.Listen)
+}
+
+// normalizeAgentConfig 填入用量接管的默认等待时间。
+func normalizeAgentConfig(cfg AgentConfig) AgentConfig {
+	// 1. 非正数使用默认等待时间。
+	if cfg.TakeoverWaitSeconds <= 0 {
+		cfg.TakeoverWaitSeconds = defaultTakeoverWaitSeconds
+	}
+	return cfg
 }
 
 func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
