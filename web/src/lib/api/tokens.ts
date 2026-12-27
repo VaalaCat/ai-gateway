@@ -107,6 +107,31 @@ export function useUpdateToken() {
   });
 }
 
+export type BatchEditTokenFields = Partial<Pick<Token,
+  "status" | "trace_enabled" | "trace_mode" | "byok_only" | "models" | "expired_at" | "allowed_channel_ids"
+>> & ({ api_role_mode: APIRoleMode; api_role_ids: number[] } | { api_role_mode?: never; api_role_ids?: never });
+
+interface BatchEditTokenResponse {
+  updated_count: number;
+  updated_ids: number[];
+}
+
+// 批量更新令牌并刷新相关查询。
+export function useBatchEditTokens() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    // 1. 提交选中的令牌和字段。
+    mutationFn: (body: { ids: number[]; fields: BatchEditTokenFields }) =>
+      api.post<BatchEditTokenResponse>("/tokens/batch-edit", body),
+    // 2. 更新成功后刷新令牌、可用模型和权限查询。
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tokens"] });
+      queryClient.invalidateQueries({ queryKey: ["available-models"] });
+      clearAPIAuthorityDerivedCache(queryClient);
+    },
+  });
+}
+
 export function useDeleteToken() {
   const queryClient = useQueryClient();
   return useMutation({

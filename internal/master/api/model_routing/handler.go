@@ -21,6 +21,8 @@ type Handler struct {
 func validateErrorToAPI(ve *dao.ValidateError) error {
 	status := http.StatusBadRequest
 	switch ve.Code() {
+	case dao.ErrCodeInvalidMemberKind:
+		return api.BadRequestError(ve.Error(), nil)
 	case dao.ErrCodeReferencedBy:
 		status = http.StatusConflict
 	case dao.ErrCodeNotFound:

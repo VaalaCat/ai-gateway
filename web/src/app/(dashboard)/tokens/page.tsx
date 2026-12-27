@@ -5,13 +5,14 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 import { ColumnDef } from "@tanstack/react-table";
-import type { ExpandedState } from "@tanstack/react-table";
+import type { ExpandedState, RowSelectionState } from "@tanstack/react-table";
 import { toast } from "sonner";
 import { MoreHorizontal, Plus } from "lucide-react";
 
 import { DataTable } from "@/components/data-table/data-table";
 import { DataTableColumnHeader } from "@/components/data-table/column-header";
 import { FilterableToolbar } from "@/components/data-table/filterable-toolbar";
+import { createSelectionColumn } from "@/components/data-table/selection-column";
 import { useFilterState } from "@/components/data-table/use-filter-state";
 import type { FilterSpec } from "@/components/data-table/filter-spec";
 import { Button } from "@/components/ui/button";
@@ -46,6 +47,7 @@ import { DateCell } from "@/components/business/date-cell";
 import { EntityMultiPicker } from "@/components/business/entity-picker/entity-multi-picker";
 import { EntityPicker } from "@/components/business/entity-picker/entity-picker";
 import { EntityLabel } from "@/components/business/entity-label";
+import { TokenBatchEditDialog } from "@/components/business/token-batch-edit-dialog";
 import { TokenDetailPanel } from "@/components/business/token-detail-panel";
 import { TokenTraceBadge, TokenTraceFields } from "@/components/business/token-trace-fields";
 import {
@@ -133,6 +135,8 @@ function TokensPageContent() {
   } satisfies FilterSpec), [t, tc]);
 
   const [filterValues, setFilterValues] = useFilterState(filterSpec);
+  const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
+  const [batchEditOpen, setBatchEditOpen] = useState(false);
 
   const router = useRouter();
   const [expandedState, setExpandedState] = useState<ExpandedState>(() => {
@@ -198,18 +202,25 @@ function TokensPageContent() {
   }, [billingRows.isError, tc]);
 
   const tokens = data?.data ?? [];
+  const selectedTokenIds = tokens.filter(({ id }) => rowSelection[String(id)]).map(({ id }) => id);
   const total = data?.total ?? 0;
   const pageCount = Math.ceil(total / pageSize) || 1;
   const billingTotal = billingRows.data?.total ?? 0;
   const billingPageCount = Math.ceil(billingTotal / billingPageSize) || 1;
 
   const handlePaginationChange = (newPage: number, newPageSize: number) => {
+    setRowSelection({});
     if (newPageSize !== pageSize) {
       setPage(1);
       setPageSize(newPageSize);
     } else {
       setPage(newPage);
     }
+  };
+
+  const handleFilterChange = (next: Parameters<typeof setFilterValues>[0]) => {
+    setRowSelection({});
+    setFilterValues(next);
   };
 
   const createMutation = useCreateToken();
@@ -354,6 +365,7 @@ function TokensPageContent() {
 
   const columns = useMemo(() => {
     const cols: ColumnDef<Token>[] = [
+      createSelectionColumn<Token>({ selectAll: t("batchSelectPage"), selectRow: t("batchSelectRow") }),
       {
         accessorKey: "id",
         header: ({ column }) => <DataTableColumnHeader column={column} title={tc("id")} />,
@@ -391,7 +403,7 @@ function TokensPageContent() {
         accessorKey: "expired_at",
         header: ({ column }) => <DataTableColumnHeader column={column} title={t("expiredAt")} />,
         cell: ({ row }) =>
-          row.original.expired_at
+          row.original.expired_at > 0
             ? <DateCell timestamp={row.original.expired_at} />
             : t("neverExpire"),
       },
@@ -521,17 +533,40 @@ function TokensPageContent() {
         onPaginationChange={handlePaginationChange}
         defaultColumnVisibility={{ template_id: false }}
         toolbar={
-          <FilterableToolbar
-            spec={filterSpec}
-            value={filterValues}
-            onChange={setFilterValues}
-          />
+          <div className="flex flex-col gap-2">
+            <FilterableToolbar spec={filterSpec} value={filterValues} onChange={handleFilterChange} />
+            {selectedTokenIds.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2">
+                <span className="text-meta text-muted-foreground">{t("batchSelected", { count: selectedTokenIds.length })}</span>
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="outline" onClick={() => setRowSelection({})}>
+                    {t("batchClearSelection")}
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={() => setBatchEditOpen(true)}>
+                    {t("batchEdit")}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
         }
+        rowSelection={rowSelection}
+        onRowSelectionChange={setRowSelection}
         expandedState={expandedState}
         onExpandedStateChange={setExpandedState}
         getRowId={(row) => String(row.id)}
         renderExpandedRow={(row) => <TokenDetailPanel token={row.original} />}
       />
+
+      {batchEditOpen && (
+        <TokenBatchEditDialog
+          ids={selectedTokenIds}
+          isAdmin={isAdmin}
+          canEditModelWhitelist={canEditModelWhitelist}
+          onClose={() => setBatchEditOpen(false)}
+          onSucceeded={() => setRowSelection({})}
+        />
+      )}
 
       {showBillingView && (
         <div className="space-y-4 rounded-xl border p-4">

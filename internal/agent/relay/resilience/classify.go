@@ -11,8 +11,9 @@ import (
 // Decision 是分类表对一次 attempt 结果的判定。
 type Decision struct {
 	RetrySameChannel bool // 是否对同一 channel 重试
-	CountToBreaker   bool // 是否计入该 channel 熔断失败
+	CountToBreaker   bool // 是否计入熔断和渠道自动禁用
 	AbortAll         bool // 是否整体放弃(不再重试也不转下一 channel)
+	modelFailure     bool // 熔断失败是否只记在真实模型上
 }
 
 // Classify 按 spec §1.3 错误分类表判定。无错误 → 全 false(成功)。
@@ -30,10 +31,12 @@ func Classify(res state.AttemptResult) Decision {
 		return Decision{RetrySameChannel: true, CountToBreaker: true}
 	}
 	switch {
-	case upErr.Status == 0 || upErr.Status >= 500 || upErr.Status == 429:
+	case upErr.Status == 0:
 		return Decision{RetrySameChannel: true, CountToBreaker: true}
+	case upErr.Status >= 500 || upErr.Status == 429:
+		return Decision{RetrySameChannel: true, CountToBreaker: true, modelFailure: true}
 	case upErr.Status == 401 || upErr.Status == 403:
-		return Decision{CountToBreaker: true} // 凭证坏,不重试但转下一 channel,计熔断
+		return Decision{CountToBreaker: true, modelFailure: true}
 	default:
 		return Decision{} // 其它 4xx:转下一 channel,不重试不熔断
 	}

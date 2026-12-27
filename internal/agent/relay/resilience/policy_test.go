@@ -20,7 +20,7 @@ import (
 func chAttempt(id uint) state.Attempt {
 	c := &models.Channel{}
 	c.ID = id
-	return state.Attempt{Channel: c, Source: state.SourceAdmin, SourceID: id}
+	return state.Attempt{Channel: c, Source: state.SourceAdmin, SourceID: id, RealModel: "provider-model"}
 }
 
 func okRes() state.AttemptResult { return state.AttemptResult{} }
@@ -132,6 +132,51 @@ func TestRunner_BreakerOpenSkipsDispatch(t *testing.T) {
 	}
 }
 
+func TestRunner_BreakerScope(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		status           int
+		wantOpen         string
+		wantOtherBlocked bool
+	}{
+		{"rate limit blocks only one model", http.StatusTooManyRequests, "channel circuit breaker open (channel 7, model gpt-6.2-sol)", false},
+		{"transport failure blocks all models", 0, "channel circuit breaker open (channel 7)", true},
+		{"unauthorized blocks only one model", http.StatusUnauthorized, "channel circuit breaker open (channel 7, model gpt-6.2-sol)", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{BackoffBaseMs: 1, BackoffMaxMs: 2, BreakerThreshold: 1, BreakerCooldownMs: 5000, BreakerEnabled: true}
+			runner := &Runner{Settings: settingsFromCfg(cfg), Breakers: NewRegistry()}
+			attempt := chAttempt(7)
+			attempt.RealModel = "gpt-6.2-sol"
+			upstreamErr := &common.UpstreamError{Status: tt.status}
+			result := runner.Run(nil, attempt, realDispatch(func() state.AttemptResult {
+				return state.AttemptResult{Err: upstreamErr}
+			}))
+			require.Same(t, upstreamErr, result.Err)
+
+			dispatches := 0
+			dispatch := realDispatch(func() state.AttemptResult {
+				dispatches++
+				return okRes()
+			})
+			result = runner.Run(nil, attempt, dispatch)
+			require.Zero(t, dispatches)
+			require.ErrorIs(t, result.Err, ErrBreakerOpen)
+			require.EqualError(t, result.Err, tt.wantOpen)
+
+			attempt.RealModel = "gpt-6.1-sol"
+			result = runner.Run(nil, attempt, dispatch)
+			if tt.wantOtherBlocked {
+				require.Zero(t, dispatches)
+				require.EqualError(t, result.Err, tt.wantOpen)
+			} else {
+				require.Equal(t, 1, dispatches)
+				require.NoError(t, result.Err)
+			}
+		})
+	}
+}
+
 func TestRunner_GlobalBreakerDisabled_DoesNotSkipDispatch(t *testing.T) {
 	cfg := Config{MaxRetries: 0, BackoffBaseMs: 1, BackoffMaxMs: 2, BreakerThreshold: 1, BreakerCooldownMs: 50, BreakerEnabled: false}
 	reg := NewRegistry()
@@ -225,7 +270,7 @@ func TestRunner_DisablingBreakerDropsOldOpenStateBeforeReenable(t *testing.T) {
 	attempt := chAttempt(14)
 
 	runner.Run(nil, attempt, realDispatch(errRes))
-	require.Equal(t, 1, registry.Len())
+	require.Equal(t, 2, registry.Len())
 
 	off := false
 	attempt.Channel.Resilience = datatypes.NewJSONType(models.ChannelResilience{BreakerEnabled: &off})

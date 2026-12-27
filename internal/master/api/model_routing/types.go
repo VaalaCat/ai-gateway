@@ -60,6 +60,7 @@ type TokenRoutingPreviewRequest struct {
 
 type MemberInput struct {
 	Ref      string `json:"ref"`
+	Kind     string `json:"kind,omitempty"`
 	Priority int    `json:"priority"`
 	Weight   int    `json:"weight"`
 }

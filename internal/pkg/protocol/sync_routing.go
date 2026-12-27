@@ -16,6 +16,7 @@ type SyncedRouting struct {
 // RoutingMember 与 models.RoutingMember 字段一致。protocol 包独立定义避免反向依赖 models 包。
 type RoutingMember struct {
 	Ref      string `json:"ref"`
+	Kind     string `json:"kind,omitempty"`
 	Priority int    `json:"priority"`
 	Weight   int    `json:"weight"`
 }

@@ -48,8 +48,7 @@ func (r *Runner) globalDefaults() Config {
 
 // Run 解析该 channel 有效配置，组装 failsafe 策略栈，执行 dispatch 闭包。
 //
-// 策略顺序：retry 最外 → breaker 居中。等价组合：retry(breaker(dispatch))，
-// retry 每次都经过 breaker 计账。
+// 策略顺序：重试 → 渠道熔断 → 模型熔断 → dispatch。
 //
 // 不套"单次超时"策略：dispatch 对流式响应要等整个流写完才返回，failsafe 的
 // Timeout 到点不会取消底层 HTTP，只会丢下仍在写客户端的 dispatch 并误触发转移，
@@ -100,24 +99,37 @@ func (r *Runner) Run(rctx *state.RelayContext, a state.Attempt, dispatch func() 
 	}
 
 	if !cfg.BreakerEnabled {
-		if r.Breakers != nil {
-			r.Breakers.Delete(BreakerKey{Source: a.Source, ID: channelID})
-		}
+		r.Breakers.DeleteChannel(a.Source, channelID)
 		res, _ := failsafe.With[state.AttemptResult](retry).
 			Get(dispatchAndObserve)
 		return res
 	}
 
-	cb := r.Breakers.Get(BreakerKey{Source: a.Source, ID: channelID}, cfg)
-	res, err := failsafe.With[state.AttemptResult](retry, cb).
-		Get(dispatchAndObserve)
+	channelBreaker := r.Breakers.Get(BreakerKey{Source: a.Source, ID: channelID}, cfg)
+	dispatchWithBreaker := dispatchAndObserve
+	if a.RealModel != "" {
+		modelBreaker := r.Breakers.Get(BreakerKey{Source: a.Source, ID: channelID, Model: a.RealModel}, cfg)
+		modelExecutor := failsafe.With[state.AttemptResult](modelBreaker)
+		dispatchWithBreaker = func() (state.AttemptResult, error) {
+			res, err := modelExecutor.Get(dispatchAndObserve)
+			if errors.Is(err, circuitbreaker.ErrOpen) {
+				return res, fmt.Errorf("%w (channel %d, model %s)", ErrBreakerOpen, channelID, a.RealModel)
+			}
+			return res, err
+		}
+	}
+	res, err := failsafe.With[state.AttemptResult](retry, channelBreaker).
+		Get(dispatchWithBreaker)
 
 	if errors.Is(err, circuitbreaker.ErrOpen) {
+		err = fmt.Errorf("%w (channel %d)", ErrBreakerOpen, channelID)
+	}
+	if errors.Is(err, ErrBreakerOpen) {
 		if attemptResultObserved {
 			// 本轮已有真实结果时，breaker open 只负责停止后续 retry，不能覆盖失败原因。
 			return attemptResult
 		}
-		return state.AttemptResult{Err: fmt.Errorf("%w (channel %d)", ErrBreakerOpen, channelID)}
+		return state.AttemptResult{Err: err}
 	}
 	return res
 }

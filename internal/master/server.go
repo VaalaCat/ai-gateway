@@ -1043,6 +1043,7 @@ func (s *Server) setupRoutes() {
 	// Token/Log/Stats routes on userAuth (accessible by all authenticated users)
 	userAuth.GET("/tokens", api.Adapt(adapter, api.BindQuery, tokenH.List))
 	userAuth.POST("/tokens", api.Adapt(adapter, api.BindJSON, tokenH.Create))
+	userAuth.POST("/tokens/batch-edit", api.Adapt(adapter, api.BindJSON, tokenH.BatchEdit))
 	userAuth.GET("/tokens/:id", api.Adapt(adapter, api.BindURI, tokenH.Get))
 	userAuth.PUT("/tokens/:id", api.Adapt(adapter, api.BindURIAndBodyMap, tokenH.Update))
 	userAuth.DELETE("/tokens/:id", api.Adapt(adapter, api.BindURI, tokenH.Delete))

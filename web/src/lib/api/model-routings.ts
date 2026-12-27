@@ -187,21 +187,7 @@ export function useGlobalRoutingNames(enabled = true) {
 }
 
 /**
- * user portal 候选集：
- * - models：用所选 token 的 sk-key 调 /v1/models（共享 4 层 AND 过滤），
- *   返回的真实模型 ID。
- * - global_routings：直接拿 /global-routing-names 的返回值（所有 enabled
- *   global routing 名），不与 models 取交集。
- *
- * 历史背景：之前实现把两者取交集放进 global_routings，由于 /v1/models 不返回
- * routing 名，交集恒为空，导致 user 模式 ref combobox 看不到任何 routing。
- *
- * 安全性：用户引用 global routing 不会越权——routing 解析到具体 model 后
- * 仍走 token 4 层过滤；引用本身只是表单层的关系。/global-routing-names
- * 后端只返回 enabled=true 的 routing。
- *
- * 不走默认 ApiClient（ApiClient 强制覆盖 Authorization 为 session JWT）。
- * 使用裸 fetch；401/5xx 不外抛全局登出，仅作为 query error 上报。
+ * 用所选令牌获取真实模型候选，另取所有启用的全局路由名。
  */
 export function useRoutingCandidatesByToken(
   tokenKey: string | null | undefined,
@@ -216,24 +202,21 @@ export function useRoutingCandidatesByToken(
       if (!tokenKey) {
         return { models: [], global_routings: [] };
       }
-      const res = await fetch("/v1/models", {
+      // 1. 以所选令牌读取模型候选，不使用会写入会话 JWT 的 ApiClient。
+      const candidatesPath = "/v1/routing-member-candidates";
+      const res = await fetch(candidatesPath, {
         headers: {
           Authorization: `Bearer ${tokenKey}`,
         },
       });
       if (!res.ok) {
-        throw new Error(`/v1/models ${res.status}`);
+        throw new Error(`${candidatesPath} ${res.status}`);
       }
-      const body = (await res.json()) as {
-        data?: { id: string; owned_by?: string }[];
-      };
-      const visible = body.data ?? [];
+      const candidates = (await res.json()) as Pick<RoutingCandidates, "models" | "visible_refs">;
+      // 2. 把真实模型和全局路由分别列入候选。
       return {
-        models: visible
-          .filter((model) => model.owned_by !== "ai-gateway-routing")
-          .map((model) => model.id),
+        ...candidates,
         global_routings: routingNamesQuery.data?.names ?? [],
-        visible_refs: visible.map((model) => model.id),
       };
     },
   });

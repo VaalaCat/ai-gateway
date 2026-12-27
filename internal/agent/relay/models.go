@@ -49,3 +49,14 @@ func ListModels(store *cache.Store) gin.HandlerFunc {
 		})
 	}
 }
+
+// ListRoutingMemberCandidates 返回所选令牌可见的路由成员候选。
+func ListRoutingMemberCandidates(store *cache.Store) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// 1. 使用令牌身份列出候选模型和可见引用。
+		identity, _ := c.Get(consts.CtxKeyUserInfo)
+		ui, _ := identity.(*app.UserInfo)
+		modelNames, visibleRefs := modelview.ListRoutingMemberCandidates(c.Request.Context(), store, ui)
+		c.JSON(http.StatusOK, gin.H{"models": modelNames, "visible_refs": visibleRefs})
+	}
+}

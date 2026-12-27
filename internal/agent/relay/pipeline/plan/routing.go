@@ -30,7 +30,7 @@ type ResolveCtx struct {
 	depth      int
 	trace      []string
 	lastChain  []uint // 上次成功 resolve 经过的 routing IDs（深→浅，resolveStep 成功路径自下而上 append）
-	pickMember func([]protocol.RoutingMember, map[string]bool) string
+	pickMember func([]protocol.RoutingMember, map[string]bool) protocol.RoutingMember
 	// Inspection must keep exhausting a different routing path even when it
 	// converges on the same real model as the previous path. Online Relay keeps
 	// the historical stop-on-repeat behavior.
@@ -68,18 +68,17 @@ func (c *ResolveCtx) Trace() []string {
 	return out
 }
 
-// MarkMemberExhausted 让本次请求后续 ResolveToRealModel 跳过 realModel。
-// 通过把 lastChain 上每一层 routing 的 excluded 都加上 realModel 实现。
-// lastChain 由 resolveStep 成功路径上自下而上 append。
+// MarkMemberExhausted 在选出真实模型的路由里记录该模型已用尽。
 func (c *ResolveCtx) MarkMemberExhausted(realModel string) {
-	for _, routingID := range c.lastChain {
-		if c.excluded[routingID] == nil {
-			c.excluded[routingID] = make(map[string]bool)
-		}
-		c.excluded[routingID][realModel] = true
+	// 1. 只在上次解析的最内层路由划掉模型。
+	if realModel == "" || len(c.lastChain) == 0 {
+		return
 	}
-	// visited/depth 已被 defer 清理，无需重置
-	// trace 不动，由调用方决定是否清空
+	leafID := c.lastChain[0]
+	if c.excluded[leafID] == nil {
+		c.excluded[leafID] = make(map[string]bool)
+	}
+	c.excluded[leafID][realModel] = true
 }
 
 // ResolveToRealModel 把入参 ref 解析为真实 model 名；空串表示该次解析整链失败。
@@ -142,23 +141,26 @@ func resolveStep(requestCtx context.Context, store RoutingStore, ref string, own
 			pickMember = selectRoutingMember
 		}
 		member := pickMember(r.Members, walk.excluded[r.ID])
-		if member == "" {
+		if member.Ref == "" {
 			return ""
 		}
-		result := resolveStep(requestCtx, store, member, owner, walk, false)
+		result := member.Ref
+		if member.Kind != "model" {
+			result = resolveStep(requestCtx, store, member.Ref, owner, walk, false)
+		}
 		if result != "" {
 			walk.lastChain = append(walk.lastChain, r.ID)
 			return result
 		}
 		// 递归失败：才把这个 member 加 excluded，成功路径不 mark
-		walk.excluded[r.ID][member] = true
+		walk.excluded[r.ID][member.Ref] = true
 	}
 }
 
 func selectDeterministicRoutingMember(
 	members []protocol.RoutingMember,
 	excluded map[string]bool,
-) string {
+) protocol.RoutingMember {
 	candidates := make([]protocol.RoutingMember, 0, len(members))
 	for _, member := range members {
 		if !excluded[member.Ref] {
@@ -166,7 +168,7 @@ func selectDeterministicRoutingMember(
 		}
 	}
 	if len(candidates) == 0 {
-		return ""
+		return protocol.RoutingMember{}
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].Priority != candidates[j].Priority {
@@ -174,12 +176,12 @@ func selectDeterministicRoutingMember(
 		}
 		return candidates[i].Ref < candidates[j].Ref
 	})
-	return candidates[0].Ref
+	return candidates[0]
 }
 
-// selectRoutingMember 按 priority 分组取最高组、组内按 weight 加权随机选一个 ref。
+// selectRoutingMember 按 priority 分组取最高组、组内按 weight 加权随机选一个成员。
 // excluded 中的 ref 跳过。
-func selectRoutingMember(members []protocol.RoutingMember, excluded map[string]bool) string {
+func selectRoutingMember(members []protocol.RoutingMember, excluded map[string]bool) protocol.RoutingMember {
 	var candidates []protocol.RoutingMember
 	for _, m := range members {
 		if excluded[m.Ref] {
@@ -188,7 +190,7 @@ func selectRoutingMember(members []protocol.RoutingMember, excluded map[string]b
 		candidates = append(candidates, m)
 	}
 	if len(candidates) == 0 {
-		return ""
+		return protocol.RoutingMember{}
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].Priority > candidates[j].Priority
@@ -204,7 +206,7 @@ func selectRoutingMember(members []protocol.RoutingMember, excluded map[string]b
 	return weightedRandomMember(group)
 }
 
-func weightedRandomMember(members []protocol.RoutingMember) string {
+func weightedRandomMember(members []protocol.RoutingMember) protocol.RoutingMember {
 	total := 0
 	for _, m := range members {
 		w := m.Weight
@@ -222,8 +224,8 @@ func weightedRandomMember(members []protocol.RoutingMember) string {
 		}
 		r -= w
 		if r < 0 {
-			return m.Ref
+			return m
 		}
 	}
-	return members[len(members)-1].Ref
+	return members[len(members)-1]
 }

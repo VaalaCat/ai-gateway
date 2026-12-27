@@ -1225,6 +1225,7 @@ export interface CacheStatsResponse {
 
 export interface RoutingMember {
   ref: string;
+  kind?: "" | "model" | "routing";
   priority: number;
   weight: number;
 }

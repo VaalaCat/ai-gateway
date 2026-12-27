@@ -2,7 +2,6 @@ package token
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -20,12 +19,12 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/events"
-	"github.com/VaalaCat/ai-gateway/internal/pkg/utils"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
+// Update 查找令牌、校验并写入字段，随后发布同步事件。
 func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error) {
+	// 1. 查找令牌并检查所属用户。
 	id, _ := strconv.ParseUint(req.ID, 10, 64)
 	scope := middleware.GetScope(c.Context)
 
@@ -41,12 +40,13 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 		return models.Token{}, api.NotFoundError(consts.ErrNotFound)
 	}
 
+	// 2. 解析角色，并按请求权限筛选和校验字段。
 	updates := req.Fields
 	if updates == nil {
 		updates = map[string]any{}
 	}
 	delete(updates, "id")
-	delete(updates, "key") // key is immutable
+	delete(updates, "key")
 	apiRoleUpdate, err := parseAPIRoleUpdate(updates)
 	if err != nil {
 		return models.Token{}, api.BadRequestError(err.Error(), err)
@@ -60,8 +60,6 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 		}
 	}
 
-	// Normal users can modify name, trace_enabled, trace_mode, and status.
-	// Enabling a token requires positive balance; disabling is always allowed.
 	if scope != nil && !scope.IsAdmin {
 		allowed := map[string]any{}
 		if v, ok := updates["models"]; ok {
@@ -88,17 +86,9 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 			allowed["byok_only"] = v
 		}
 		if v, ok := updates["status"]; ok {
-			// 仅"真·禁用→启用"才需要余额校验。已启用令牌原样重提 status
-			// (例如编辑表单整体回传以改 trace_enabled) 不算启用动作。
-			enabling := api.StatusEqualsEnabled(v) && existing.Status != consts.StatusEnabled
-			if enabling {
-				owner, err := q.User().GetByID(existing.UserID)
-				if err != nil {
-					return models.Token{}, api.InternalError("load token owner failed", err)
-				}
-				// 余额==0 是"无钱但未欠债"的合法态;只有真欠债(<0)才拦启用。
-				if owner.Quota < 0 {
-					return models.Token{}, api.BadRequestError("insufficient balance, cannot enable token", nil)
+			if api.StatusEqualsEnabled(v) && existing.Status != consts.StatusEnabled {
+				if err := validateTokenOwnerBalance(q.User(), existing.UserID); err != nil {
+					return models.Token{}, err
 				}
 			}
 			allowed["status"] = v
@@ -107,13 +97,9 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 	}
 
 	if raw, ok := updates["trace_mode"]; ok {
-		value, ok := raw.(string)
-		if !ok {
-			return models.Token{}, api.BadRequestError("trace_mode must be a string", nil)
-		}
-		mode, err := models.NormalizeTokenTraceModeForWrite(value)
+		mode, err := normalizeTokenTraceMode(raw)
 		if err != nil {
-			return models.Token{}, api.BadRequestError(err.Error(), err)
+			return models.Token{}, err
 		}
 		updates["trace_mode"] = mode
 	}
@@ -133,34 +119,20 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 		updates["user_id"] = userID
 	}
 
-	// Validate models JSON format if present
 	if modelsRaw, ok := updates["models"]; ok {
-		modelsStr, isStr := modelsRaw.(string)
-		if !isStr {
-			return models.Token{}, api.BadRequestError("models must be a JSON array string", nil)
-		}
-		if modelsStr != "" {
-			var patterns []string
-			if err := json.Unmarshal([]byte(modelsStr), &patterns); err != nil {
-				return models.Token{}, api.BadRequestError("invalid models JSON: must be a JSON array of strings", err)
-			}
-			if err := utils.ValidateModelPatterns(patterns); err != nil {
-				return models.Token{}, api.BadRequestError("invalid model pattern: "+err.Error(), err)
-			}
+		if err := validateTokenModels(modelsRaw); err != nil {
+			return models.Token{}, err
 		}
 	}
-
 	if raw, ok := updates["allowed_channel_ids"]; ok {
-		ids, err := normalizeAllowedChannelIDs(raw)
+		ids, err := normalizeTokenAllowedChannelIDs(raw)
 		if err != nil {
-			return models.Token{}, api.BadRequestError(err.Error(), err)
+			return models.Token{}, err
 		}
-		if err := validateAllowedChannelIDsForToken(ids); err != nil {
-			return models.Token{}, api.BadRequestError(err.Error(), err)
-		}
-		updates["allowed_channel_ids"] = datatypes.JSONSlice[uint](ids)
+		updates["allowed_channel_ids"] = ids
 	}
 
+	// 3. 写入令牌列和角色绑定。
 	deletedManagedRoleID, err := applyTokenUpdate(daoCtx, c.RequestContext(), scope, existing.ID, updates, apiRoleUpdate)
 	if err != nil {
 		if errors.Is(err, dao.ErrTokenNotFoundOrOwnershipChanged) {
@@ -175,6 +147,7 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 		return models.Token{}, api.InternalError("update token failed", err)
 	}
 
+	// 4. 读取已提交的令牌并发布同步事件。
 	publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(c.RequestContext()), 10*time.Second)
 	defer cancelPublish()
 	publishQuery := dao.NewAdminQuery(dao.NewContextWithContext(c.App, publishCtx))
@@ -201,6 +174,7 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 	return *token, nil
 }
 
+// applyTokenUpdate 写入单把令牌的字段，校验并更新本次提交的角色绑定。
 func applyTokenUpdate(
 	daoCtx dao.Context,
 	requestCtx context.Context,
@@ -209,12 +183,13 @@ func applyTokenUpdate(
 	updates map[string]any,
 	roleUpdate *APIRoleUpdateRequest,
 ) (uint, error) {
+	// 1. 写入未涉及角色绑定的更新。
 	if roleUpdate == nil {
 		return 0, dao.NewAdminMutation(daoCtx).Token().Update(tokenID, updates)
 	}
+	// 2. 在事务内重新读取令牌，校验角色分配并写入令牌列和绑定。
 	var deletedManagedRoleID uint
 	err := dao.RunInCoreTx[dao.Context](daoCtx, func(txCtx dao.Context) error {
-		db := txCtx.GetCoreDB()
 		query := dao.NewAdminQuery(txCtx)
 		administrator := scope == nil || scope.IsAdmin
 		current, err := query.Token().GetByID(tokenID)
@@ -232,38 +207,38 @@ func applyTokenUpdate(
 			return err
 		}
 		updates["api_role_mode"] = roleUpdate.Mode
-		mutation := dao.NewAdminMutation(txCtx)
-		if err := updateTokenRoleMode(mutation.Token(), current.ID, scope, administrator, updates); err != nil {
+		tokens := dao.NewAdminMutation(txCtx).Token()
+		if administrator {
+			err = tokens.UpdateExisting(current.ID, updates)
+		} else {
+			err = tokens.UpdateOwned(current.ID, scope.UserID, updates)
+		}
+		if err != nil {
 			return err
 		}
-		if roleUpdate.Mode == models.APIRoleModeInherit {
-			removedID, err := apiaccessgrant.RemoveManagedRole(db, apiaccessgrant.PrincipalRef{Type: models.APIPrincipalToken, ID: tokenID})
-			if err != nil {
-				return err
-			}
-			deletedManagedRoleID = removedID
-			return mutation.APIRBAC().ReplaceRoleBindingsByPrincipal(models.APIPrincipalToken, tokenID, nil)
-		}
-		return mutation.APIRBAC().ReplaceCustomRoleBindingsByPrincipal(models.APIPrincipalToken, tokenID, roleUpdate.RoleIDs)
+		deletedManagedRoleID, err = replaceTokenAPIRoleBindings(txCtx, current.ID, roleUpdate)
+		return err
 	})
 	return deletedManagedRoleID, err
 }
 
-func updateTokenRoleMode(
-	tokens dao.AdminTokenMutation,
-	tokenID uint,
-	scope *middleware.RequestScope,
-	administrator bool,
-	updates map[string]any,
-) error {
-	if administrator {
-		return tokens.UpdateExisting(tokenID, updates)
+// replaceTokenAPIRoleBindings 按角色模式替换令牌绑定，返回删除的托管角色 ID。
+func replaceTokenAPIRoleBindings(txCtx dao.Context, tokenID uint, roleUpdate *APIRoleUpdateRequest) (uint, error) {
+	// 1. 显式模式下替换自定义角色绑定。
+	roles := dao.NewAdminMutation(txCtx).APIRBAC()
+	if roleUpdate.Mode == models.APIRoleModeExplicit {
+		return 0, roles.ReplaceCustomRoleBindingsByPrincipal(models.APIPrincipalToken, tokenID, roleUpdate.RoleIDs)
 	}
-	return tokens.UpdateOwned(tokenID, scope.UserID, updates)
-}
 
-func normalizeAllowedChannelIDs(v any) ([]uint, error) {
-	return api.NormalizeAllowedChannelIDs(v)
+	// 2. 继承模式下删除托管角色并清空令牌绑定。
+	deletedID, err := apiaccessgrant.RemoveManagedRole(txCtx.GetCoreDB(), apiaccessgrant.PrincipalRef{
+		Type: models.APIPrincipalToken,
+		ID:   tokenID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deletedID, roles.ReplaceRoleBindingsByPrincipal(models.APIPrincipalToken, tokenID, nil)
 }
 
 func normalizeUpdatedUserID(v any) (uint, error) {

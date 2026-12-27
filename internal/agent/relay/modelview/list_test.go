@@ -53,6 +53,29 @@ func mustEqual(t *testing.T, got, want [][2]string) {
 	}
 }
 
+func TestListRoutingMemberCandidates_RealModelIsNotShadowedByRouting(t *testing.T) {
+	store := &stubStore{
+		adminModels: []string{"gpt-6.2-sol", "unavailable"},
+		channelsByMdl: map[string][]*models.Channel{
+			"gpt-6.2-sol": {{ChannelCore: models.ChannelCore{ID: 1, Status: 1}}},
+			"unavailable": {{ChannelCore: models.ChannelCore{ID: 2, Status: 1}}},
+		},
+		globalRouting: []string{"gpt-6.2-sol", "unavailable"},
+	}
+	ctx := context.Background()
+	ui := &app.UserInfo{UserID: 42, TokenID: 7, AllowedChannelIDs: []uint{1}}
+	modelNames, visibleRefs := ListRoutingMemberCandidates(ctx, store, ui)
+	if want := []string{"gpt-6.2-sol"}; !reflect.DeepEqual(modelNames, want) {
+		t.Fatalf("model candidates = %v, want %v", modelNames, want)
+	}
+	if want := []string{"gpt-6.2-sol", "unavailable"}; !reflect.DeepEqual(visibleRefs, want) {
+		t.Fatalf("visible refs = %v, want %v", visibleRefs, want)
+	}
+	mustEqual(t, asNamesAndOwners(ListVisibleModels(ctx, store, ui)), [][2]string{
+		{"gpt-6.2-sol", OwnedByRouting}, {"unavailable", OwnedByRouting},
+	})
+}
+
 // Case 3（核心 bug 场景）：admin 段被 AllowedChannelIDs 排除，BYOK 段有该 model。
 // 当前 main 分支会缺失 gpt-5；本 PR 必须让它出现。
 func TestListVisibleModels_AdminBlockedButBYOKHas(t *testing.T) {

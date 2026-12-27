@@ -19,6 +19,7 @@ const (
 	ErrCodeMembersEmpty       = "members_empty"
 	ErrCodeMembersTooMany     = "members_too_many"
 	ErrCodeRefEmpty           = "ref_empty"
+	ErrCodeInvalidMemberKind  = "invalid_member_kind"
 	ErrCodeInvalidRef         = "invalid_ref"
 	ErrCodeCycleDetected      = "cycle_detected"
 	ErrCodeMaxDepth           = "max_depth"
@@ -80,10 +81,15 @@ func ValidateRouting(r *models.ModelRouting, np NameProvider) *ValidateError {
 		return newErr(ErrCodeMembersTooMany, "max 32 members", nil)
 	}
 	for i, m := range members {
+		switch m.Kind {
+		case "", "routing", "model":
+		default:
+			return newErr(ErrCodeInvalidMemberKind, "member kind must be model or routing", nil)
+		}
 		if m.Ref == "" {
 			return newErr(ErrCodeRefEmpty, "member ref is empty", map[string]any{"index": i})
 		}
-		if !np.HasModel(m.Ref) && np.GetGlobalRouting(m.Ref) == nil {
+		if !np.HasModel(m.Ref) && (m.Kind == "model" || np.GetGlobalRouting(m.Ref) == nil) {
 			return newErr(ErrCodeInvalidRef, "ref does not exist in global namespace",
 				map[string]any{"ref": m.Ref})
 		}
@@ -135,6 +141,9 @@ func dfsRouting(members []models.RoutingMember, np NameProvider,
 		return newErr(ErrCodeMaxDepth, "nesting depth exceeds 5", map[string]any{"path": path})
 	}
 	for _, m := range members {
+		if m.Kind == "model" {
+			continue
+		}
 		if visited[m.Ref] {
 			// ref 命中当前路径上的路由：存在同名真实模型则当叶子终结，否则才是真环。
 			if np.HasModel(m.Ref) {

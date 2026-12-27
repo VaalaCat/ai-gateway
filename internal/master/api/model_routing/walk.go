@@ -135,6 +135,14 @@ func walkRoutingMember(
 	node := RoutingWalkNode{
 		Ref: member.Ref, Priority: member.Priority, Weight: member.Weight, EffectivePercent: effectivePercent,
 	}
+	if member.Kind == "model" {
+		node.Kind = RoutingWalkNodeModel
+		if !targets.HasRealModel(member.Ref) {
+			node.Kind = RoutingWalkNodeInvalid
+			node.Issue = RoutingWalkIssueNotFound
+		}
+		return node, nil
+	}
 	route, found, err := targets.FindEnabledRouting(member.Ref)
 	if err != nil {
 		return RoutingWalkNode{}, err

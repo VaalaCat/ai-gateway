@@ -6,6 +6,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type AdminTokenQuery interface {
@@ -15,11 +16,13 @@ type AdminTokenQuery interface {
 	List(opts ListOptions, filter TokenListFilter) ([]models.Token, int64, error)
 	ListByTemplateID(templateID uint) ([]models.Token, error)
 	ListByIDs(ids []uint) ([]models.Token, error)
+	ListByIDsForUpdate(ids []uint, userID *uint) ([]models.Token, error)
 }
 
 type AdminTokenMutation interface {
 	Create(token *models.Token) error
 	Update(id uint, updates map[string]any) error
+	UpdateByIDs(ids []uint, updates map[string]any) (int64, error)
 	UpdateExisting(id uint, updates map[string]any) error
 	UpdateOwned(id, userID uint, updates map[string]any) error
 	Delete(id uint) error
@@ -96,6 +99,13 @@ func (m *adminTokenMutation) Update(id uint, updates map[string]any) error {
 	return m.ctx.GetCoreDB().Model(&models.Token{}).Where("id = ?", id).Updates(updates).Error
 }
 
+// UpdateByIDs 更新指定令牌的列并返回写入的行数。
+func (m *adminTokenMutation) UpdateByIDs(ids []uint, updates map[string]any) (int64, error) {
+	// 1. 按令牌 ID 批量写入字段。
+	result := m.ctx.GetCoreDB().Model(&models.Token{}).Where("id IN ?", ids).Updates(updates)
+	return result.RowsAffected, result.Error
+}
+
 func (m *adminTokenMutation) UpdateExisting(id uint, updates map[string]any) error {
 	return m.updateOne(m.ctx.GetCoreDB().Model(&models.Token{}).Where("id = ?", id), updates)
 }
@@ -162,6 +172,18 @@ func (q *adminTokenQuery) ListByIDs(ids []uint) ([]models.Token, error) {
 	}
 	var tokens []models.Token
 	err := q.ctx.GetCoreDB().Where("id IN ?", ids).Find(&tokens).Error
+	return tokens, err
+}
+
+// ListByIDsForUpdate 查询并锁定待更新的令牌。
+func (q *adminTokenQuery) ListByIDsForUpdate(ids []uint, userID *uint) ([]models.Token, error) {
+	// 1. 按 ID 和可选的所属用户查询令牌，按 ID 升序返回。
+	db := q.ctx.GetCoreDB().Where("id IN ?", ids)
+	if userID != nil {
+		db = db.Where("user_id = ?", *userID)
+	}
+	var tokens []models.Token
+	err := db.Clauses(clause.Locking{Strength: "UPDATE"}).Order("id ASC").Find(&tokens).Error
 	return tokens, err
 }
 

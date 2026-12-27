@@ -1,4 +1,4 @@
-// Package modelview 计算"当前 caller 在 /v1/models 中应见的模型列表"。
+// Package modelview 计算请求方可见的模型列表和路由成员候选。
 // 该域不依赖 chat completion 的 state.RelayContext；只需要 caller 的 UserInfo
 // 与一个最小数据接口 ModelStore（*cache.Store 天然满足）。
 package modelview
@@ -48,24 +48,47 @@ type ModelStore interface {
 // ui == nil 或 ui.UserID == 0 时按"未认证"语义处理：admin 段无白名单过滤、BYOK 段空、
 // routing 段仅 global routing。
 func ListVisibleModels(requestCtx context.Context, store ModelStore, ui *app.UserInfo) []ListedModel {
-	ctx := newListingContext(requestCtx, store, ui)
+	ctx := newListingContext(requestCtx, store, ui, true)
 	admin := collectAdmin(ctx)
 	byok := collectBYOK(ctx)
 	routing := collectRouting(ctx)
 	return merge(admin, byok, routing)
 }
 
+// ListRoutingMemberCandidates 列出令牌可见的真实模型名和成员引用名。
+func ListRoutingMemberCandidates(requestCtx context.Context, store ModelStore, ui *app.UserInfo) (modelNames, visibleRefs []string) {
+	// 1. 分别收集真实模型和路由，保留同名的真实模型。
+	ctx := newListingContext(requestCtx, store, ui, false)
+	realModels := merge(collectAdmin(ctx), collectBYOK(ctx), nil)
+	routings := collectRouting(ctx)
+
+	// 2. 返回模型候选和去重后的可见引用。
+	modelNames = make([]string, 0, len(realModels))
+	visibleRefs = make([]string, 0, len(realModels)+len(routings))
+	seen := make(map[string]bool, len(realModels))
+	for _, model := range realModels {
+		modelNames = append(modelNames, model.Name)
+		visibleRefs = append(visibleRefs, model.Name)
+		seen[model.Name] = true
+	}
+	for _, routing := range routings {
+		if !seen[routing.Name] {
+			visibleRefs = append(visibleRefs, routing.Name)
+		}
+	}
+	return modelNames, visibleRefs
+}
+
 type listingContext struct {
 	store ModelStore
 	ui    *app.UserInfo
 	// routingNames 是 global→user 顺序的有序、未去重切片，供 collectRouting 保序输出。
-	// routingSet 是同一组名字的 set，供 admin / BYOK 段做 contains 检查（map 遍历无序，
-	// 不能替代 routingNames 生成输出顺序）。两者由 ListVisibleModels 一次构建后共享。
+	// routingSet 只在 /v1/models 构建，真实模型与路由同名时隐藏真实模型。
 	routingNames []string
 	routingSet   map[string]struct{}
 }
 
-func newListingContext(ctx context.Context, store ModelStore, ui *app.UserInfo) *listingContext {
+func newListingContext(ctx context.Context, store ModelStore, ui *app.UserInfo, hideShadowedModels bool) *listingContext {
 	var names []string
 	names = append(names, store.ListGlobalRoutingNames()...)
 	if ui != nil && ui.UserID > 0 {
@@ -74,11 +97,14 @@ func newListingContext(ctx context.Context, store ModelStore, ui *app.UserInfo) 
 	if ui != nil && ui.TokenID > 0 {
 		names = append(names, store.ListTokenRoutingNames(ctx, ui.TokenID)...)
 	}
-	set := make(map[string]struct{}, len(names))
-	for _, n := range names {
-		set[n] = struct{}{}
+	listing := &listingContext{store: store, ui: ui, routingNames: names}
+	if hideShadowedModels {
+		listing.routingSet = make(map[string]struct{}, len(names))
+		for _, name := range names {
+			listing.routingSet[name] = struct{}{}
+		}
 	}
-	return &listingContext{store: store, ui: ui, routingNames: names, routingSet: set}
+	return listing
 }
 
 func collectAdmin(ctx *listingContext) []ListedModel {
@@ -123,7 +149,7 @@ func collectAdmin(ctx *listingContext) []ListedModel {
 //
 // 过滤规则（与 spec §6.4 对齐）：
 //  1. 未认证（ui == nil 或 ui.UserID == 0）→ 返回 nil
-//  2. 与 routing 段同名 → 跳过，让位 routing
+//  2. /v1/models 与 routing 段同名 → 跳过，让位 routing
 //  3. GroupModels / TokenModels 非空时按 utils.ModelMatches 过滤
 //  4. 不应用 channel 白名单（GroupAllowedChannelIDs / AllowedChannelIDs）—— BYOK
 //     绕过 channel 白名单，与 chat completion pool.go 中 SourcePrivate 的行为一致。

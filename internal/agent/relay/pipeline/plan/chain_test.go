@@ -75,6 +75,15 @@ func TestBuildChainFromStore_SameNameRoutingKeepsRoutingIdentity(t *testing.T) {
 	}
 }
 
+func TestBuildChainFromStore_NestedSameNameModelFallsBack(t *testing.T) {
+	store := nestedSameNameRoutingStore()
+	rctx := newTestRelayContext(nil, "coding-claw-smart", &app.UserInfo{UserID: 1}, 0)
+	chain := buildChainFromStore(store, rctx)
+	if !reflect.DeepEqual(chain.Models, []string{"gpt-6.2-sol", "gpt-6.1-sol"}) {
+		t.Fatalf("Models = %v, want [gpt-6.2-sol gpt-6.1-sol]", chain.Models)
+	}
+}
+
 // TestBuildChainFromStore_EmptyInput: boundary — Input.Model = "" → chain 退化为 [""] 或空。
 // 当前 ResolveToRealModel("") 返回 ""（因为 routing 查不到 + 当真实 model 名直接返回 ref）。
 // 实际：空串走 store.ResolveRouting("", 0) → nil → 返回 ref 即 ""。

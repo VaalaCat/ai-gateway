@@ -55,6 +55,7 @@ export function MembersRowEditor({
   const candidates = useTokenCandidates ? userQuery.data : adminQuery.data;
 
   const refValue = form.watch(`members.${index}.ref` as const);
+  const kindValue = form.watch(`members.${index}.kind` as const);
   const isStale =
     useTokenCandidates &&
     !!tokenKey &&
@@ -89,7 +90,11 @@ export function MembersRowEditor({
               <div className="flex flex-col gap-1">
                 <RefCombobox
                   value={field.value}
-                  onChange={field.onChange}
+                  kind={kindValue}
+                  onChange={({ ref, kind }) => {
+                    form.setValue(`members.${index}.kind`, kind, { shouldDirty: true });
+                    field.onChange(ref);
+                  }}
                   alreadyAdded={alreadyAdded}
                   excludeSelf={selfName}
                   apiMode={apiMode}

@@ -30,9 +30,10 @@ type breakerEntry struct {
 type BreakerKey struct {
 	Source state.ChannelSource
 	ID     uint
+	Model  string // 空字符串表示整条渠道
 }
 
-// Registry 是进程内、每 channel 一个熔断器的注册表(跨请求复用同实例)。
+// Registry 保存进程内各渠道和真实模型的熔断器。
 type Registry struct {
 	mu sync.Mutex
 	m  utils.SyncMap[BreakerKey, *breakerEntry]
@@ -63,7 +64,7 @@ func (r *Registry) Get(key BreakerKey, cfg Config) circuitbreaker.CircuitBreaker
 			return e.cb
 		}
 	}
-	e := &breakerEntry{cb: buildBreaker(cfg), config: cfg}
+	e := &breakerEntry{cb: buildBreaker(cfg, key.Model != ""), config: cfg}
 	e.exp.Store(now + int64(idleTTL))
 	r.m.Store(key, e)
 	return e.cb
@@ -80,6 +81,22 @@ func (r *Registry) Delete(key BreakerKey) {
 	r.mu.Unlock()
 }
 
+// DeleteChannel 删除渠道及其全部模型的熔断器。
+func (r *Registry) DeleteChannel(source state.ChannelSource, channelID uint) {
+	if r == nil {
+		return
+	}
+	// 1. 查找并删除该渠道的所有键。
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.m.Range(func(key BreakerKey, _ *breakerEntry) bool {
+		if key.Source == source && key.ID == channelID {
+			r.m.Delete(key)
+		}
+		return true
+	})
+}
+
 // sweep 删除已过 idleTTL 的 entry。Range 回调内重新 Load 防误删刚续期的。
 func (r *Registry) sweep(now time.Time) {
 	r.mu.Lock()
@@ -93,12 +110,13 @@ func (r *Registry) sweep(now time.Time) {
 	})
 }
 
-func buildBreaker(cfg Config) circuitbreaker.CircuitBreaker[state.AttemptResult] {
+func buildBreaker(cfg Config, forModel bool) circuitbreaker.CircuitBreaker[state.AttemptResult] {
 	builder := circuitbreaker.NewBuilder[state.AttemptResult]().
 		WithFailureThreshold(uint(cfg.BreakerThreshold)).
 		WithDelay(time.Duration(cfg.BreakerCooldownMs) * time.Millisecond).
 		HandleIf(func(r state.AttemptResult, _ error) bool {
-			return Classify(r).CountToBreaker
+			decision := Classify(r)
+			return decision.CountToBreaker && decision.modelFailure == forModel
 		})
 	if cfg.HalfOpenPermitLimit > 0 {
 		builder.WithSuccessThresholdRatio(1, uint(cfg.HalfOpenPermitLimit))

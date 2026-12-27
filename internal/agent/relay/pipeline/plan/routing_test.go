@@ -205,6 +205,53 @@ func TestResolve_AfterMarkExhausted_Nested(t *testing.T) {
 	}
 }
 
+func nestedSameNameRoutingStore() *stubRoutingStore {
+	return &stubRoutingStore{
+		global: map[string]*protocol.SyncedRouting{
+			"coding-claw-smart": {
+				ID: 1, Name: "coding-claw-smart", Scope: "global", Enabled: true,
+				Members: []protocol.RoutingMember{{Ref: "gpt-6.2-sol", Weight: 1}},
+			},
+			"gpt-6.2-sol": {
+				ID: 2, Name: "gpt-6.2-sol", Scope: "global", Enabled: true,
+				Members: []protocol.RoutingMember{
+					{Ref: "gpt-6.2-sol", Priority: 1, Weight: 1},
+					{Ref: "gpt-6.1-sol", Weight: 1},
+				},
+			},
+		},
+		realModels: map[string]bool{"gpt-6.2-sol": true, "gpt-6.1-sol": true},
+	}
+}
+
+func TestResolve_NestedSameNameModelFallsBackAfterExhaust(t *testing.T) {
+	store := nestedSameNameRoutingStore()
+	walk := NewResolveCtx()
+	first := resolveToRealModel(store, "coding-claw-smart", 0, walk)
+	if first != "gpt-6.2-sol" {
+		t.Fatalf("first model = %q, want gpt-6.2-sol", first)
+	}
+	walk.MarkMemberExhausted(first)
+	if second := resolveToRealModel(store, "coding-claw-smart", 0, walk); second != "gpt-6.1-sol" {
+		t.Fatalf("fallback model = %q, want gpt-6.1-sol", second)
+	}
+}
+
+func TestResolve_ModelKindSkipsSameNameRouting(t *testing.T) {
+	store := nestedSameNameRoutingStore()
+	store.global["coding-claw-smart"].Members[0].Kind = "model"
+	store.global["gpt-6.2-sol"].Members = []protocol.RoutingMember{{Ref: "should-not-pick", Weight: 1}}
+	walk := NewResolveCtx()
+	first := resolveToRealModel(store, "coding-claw-smart", 0, walk)
+	if first != "gpt-6.2-sol" {
+		t.Fatalf("first model = %q, want gpt-6.2-sol", first)
+	}
+	walk.MarkMemberExhausted(first)
+	if second := resolveToRealModel(store, "coding-claw-smart", 0, walk); second != "" {
+		t.Fatalf("exhausted route returned %q, want no model", second)
+	}
+}
+
 // 路由 gpt-5.5 的最高优先级成员就是同名真实模型 gpt-5.5：应解析为该真实模型，而非误判成环。
 func TestResolve_SelfNameShadowsRealModel(t *testing.T) {
 	s := newTestStore()

@@ -15,11 +15,13 @@ import {
 } from "@/components/ui/command";
 import { Badge } from "@/components/ui/badge";
 import { useRoutingCandidates, useRoutingCandidatesByToken } from "@/lib/api/model-routings";
+import type { RoutingMember } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export interface RefComboboxProps {
   value: string;
-  onChange: (v: string) => void;
+  kind?: RoutingMember["kind"];
+  onChange: (member: Pick<RoutingMember, "ref" | "kind">) => void;
   alreadyAdded?: string[];
   excludeSelf?: string;
   hideRoutings?: boolean;
@@ -30,6 +32,7 @@ export interface RefComboboxProps {
 
 export function RefCombobox({
   value,
+  kind,
   onChange,
   alreadyAdded = [],
   excludeSelf,
@@ -50,12 +53,10 @@ export function RefCombobox({
   const data = useTokenCandidates ? userQuery.data : adminQuery.data;
 
   const routings = (data?.global_routings ?? []).filter((n) => n !== excludeSelf);
-  // 非自身路由名不混进 Models 组：同名时 off-path 解析为路由（见后端规则）。
-  // excludeSelf 已从 routings 排除，故编辑路由 X 时同名真实模型 X 仍保留在 Models 组。
-  const models = (data?.models ?? []).filter((n) => !routings.includes(n));
+  const models = data?.models ?? [];
 
   const isAlreadyAdded = (n: string) => alreadyAdded.includes(n) && n !== value;
-  const kindOf = (n: string) => (routings.includes(n) ? "routing" : "model");
+  const selectedKind = kind || (routings.includes(value) ? "routing" : "model");
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -72,7 +73,7 @@ export function RefCombobox({
             <span className="flex items-center gap-2 truncate">
               <span className="truncate">{value}</span>
               <Badge variant="outline" className="text-xs shrink-0">
-                {kindOf(value) === "routing" ? t("refKindRouting") : t("refKindModel")}
+                {selectedKind === "routing" ? t("refKindRouting") : t("refKindModel")}
               </Badge>
             </span>
           ) : (
@@ -99,17 +100,18 @@ export function RefCombobox({
                 {models.map((n) => (
                   <CommandItem
                     key={`m-${n}`}
-                    value={n}
+                    value={`model:${n}`}
+                    keywords={[n]}
                     disabled={isAlreadyAdded(n)}
                     onSelect={() => {
-                      onChange(n);
+                      onChange({ ref: n, kind: "model" });
                       setOpen(false);
                     }}
                   >
                     <Check
                       className={cn(
                         "size-4 mr-2",
-                        n === value ? "opacity-100" : "opacity-0"
+                        n === value && selectedKind === "model" ? "opacity-100" : "opacity-0"
                       )}
                     />
                     <span className="flex-1 truncate">{n}</span>
@@ -132,17 +134,18 @@ export function RefCombobox({
                 {routings.map((n) => (
                   <CommandItem
                     key={`r-${n}`}
-                    value={n}
+                    value={`routing:${n}`}
+                    keywords={[n]}
                     disabled={isAlreadyAdded(n)}
                     onSelect={() => {
-                      onChange(n);
+                      onChange({ ref: n, kind: "routing" });
                       setOpen(false);
                     }}
                   >
                     <Check
                       className={cn(
                         "size-4 mr-2",
-                        n === value ? "opacity-100" : "opacity-0"
+                        n === value && selectedKind === "routing" ? "opacity-100" : "opacity-0"
                       )}
                     />
                     <span className="flex-1 truncate">{n}</span>

@@ -86,7 +86,7 @@ func (h *Handler) Preview(c *app.Context, req PreviewRequest) (PreviewResponse, 
 	}
 	rootMembers := make([]models.RoutingMember, len(req.Members))
 	for i, member := range req.Members {
-		rootMembers[i] = models.RoutingMember{Ref: member.Ref, Priority: member.Priority, Weight: member.Weight}
+		rootMembers[i] = models.RoutingMember(member)
 	}
 	rootRouteKey := ""
 	if existing := rIdx[req.SelfName]; existing != nil {

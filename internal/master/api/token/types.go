@@ -43,6 +43,16 @@ type UpdateRequest struct {
 	Fields map[string]any `json:"-"`
 }
 
+type BatchEditRequest struct {
+	IDs    []uint         `json:"ids"`
+	Fields map[string]any `json:"fields"`
+}
+
+type BatchEditResponse struct {
+	UpdatedCount int    `json:"updated_count"`
+	UpdatedIDs   []uint `json:"updated_ids"`
+}
+
 type APIRoleUpdateRequest struct {
 	Mode    models.APIRoleMode `json:"api_role_mode"`
 	RoleIDs []uint             `json:"api_role_ids"`

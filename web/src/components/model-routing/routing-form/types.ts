@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export const routingMemberSchema = z.object({
   ref: z.string().min(1),
+  kind: z.enum(["", "model", "routing"]).optional(),
   priority: z.number().int().min(0).max(999),
   weight: z.number().int().min(1).max(999),
 });
