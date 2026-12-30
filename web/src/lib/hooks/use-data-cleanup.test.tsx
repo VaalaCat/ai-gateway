@@ -59,6 +59,34 @@ function deferred<T>() {
 }
 
 describe("useDataCleanup", () => {
+  it.each([
+    ["historicalQuotaUsage", new TypeError("Failed to fetch")],
+    ["apiBillingFacts", new ApiError(503, "busy", { code: "CleanupDatabaseBusy" })],
+  ] as const)("only previews %s again when a deletion batch fails", async (categoryID, error) => {
+    const deleteBatch = vi.fn()
+      .mockResolvedValueOnce({ deleted: 500, has_more: true, next_snapshot_max_key: "10:123" })
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce({ deleted: 1, has_more: false });
+    const previewTable = vi.fn()
+      .mockImplementationOnce(async (table: CleanupTableRef) => ({ ...previewFor(table, 501), snapshot_max_key: "510:123" }))
+      .mockImplementationOnce(async (table: CleanupTableRef) => ({ ...previewFor(table, 1), snapshot_max_key: "9:124" }));
+    const { result, queryClient } = renderCleanupHook({ previewTable, deleteBatch });
+    const refresh = vi.spyOn(queryClient, "invalidateQueries");
+    await act(() => result.current.preview(categoryID, "2026-07-21"));
+    await act(() => result.current.start());
+    expect(result.current.run).toMatchObject({ status: "paused", deleted: 500 });
+    expect(deleteBatch.mock.calls.map(([req]) => req.snapshot_max_key)).toEqual(["510:123", "10:123"]);
+    expect(refresh).toHaveBeenCalledWith({ queryKey: ["system-stats"] });
+    refresh.mockClear();
+    await act(() => result.current.retry());
+    expect(deleteBatch).toHaveBeenCalledTimes(2);
+    expect(previewTable).toHaveBeenCalledTimes(2);
+    expect(result.current.run).toMatchObject({ status: "ready", deleted: 0, totalToDelete: 1 });
+    expect(refresh).toHaveBeenCalledWith({ queryKey: ["system-stats"] });
+    await act(() => result.current.start());
+    expect(deleteBatch.mock.calls[2][0].snapshot_max_key).toBe("9:124");
+    expect(result.current.run).toMatchObject({ status: "completed", deleted: 1 });
+  });
   it("previews category tables sequentially and sums deletable rows", async () => {
     const calls: string[] = [];
     const previewTable = vi.fn(async (table: CleanupTableRef) => {

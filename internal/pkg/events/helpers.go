@@ -93,12 +93,16 @@ func PublishUsageCompleted(ctx context.Context, bus app.EventBus, payload protoc
 	return Publish(ctx, bus, UsageCompletedTopic, payload)
 }
 
-func PublishUserQuotaDepleted(ctx context.Context, bus app.EventBus, payload models.User) error {
-	return Publish(ctx, bus, UserQuotaDepletedTopic, payload)
+// PublishQuotaUsagesSync 发送已提交的周期累计值。
+func PublishQuotaUsagesSync(ctx context.Context, bus app.EventBus, payload protocol.QuotaUsagesSync) error {
+	// 1. 将来源 Agent 和累计值交给 Master 同步发布器。
+	return Publish(ctx, bus, QuotaUsagesSyncTopic, payload)
 }
 
-func PublishUserQuotaSync(ctx context.Context, bus app.EventBus, payload protocol.UserQuotaSync) error {
-	return Publish(ctx, bus, UserQuotaSyncTopic, payload)
+// PublishBudgetChanged 发布计费配置涉及的对象编号。
+func PublishBudgetChanged(ctx context.Context, bus app.EventBus, payload protocol.BudgetChanged) error {
+	// 1. 只发送需要补查的对象。
+	return Publish(ctx, bus, BudgetChangedTopic, payload)
 }
 
 func PublishAgentRouteCreate(ctx context.Context, bus app.EventBus, payload models.AgentRoute) error {
@@ -127,14 +131,6 @@ func SubscribeUsageReported(bus app.EventBus, handler func(context.Context, prot
 
 func SubscribeUsageCompleted(bus app.EventBus, handler func(context.Context, protocol.UsageLogEntry) error) (eventbus.Subscription, error) {
 	return Subscribe(bus, UsageCompletedTopic, handler)
-}
-
-func SubscribeUserQuotaDepleted(bus app.EventBus, handler func(context.Context, models.User) error) (eventbus.Subscription, error) {
-	return Subscribe(bus, UserQuotaDepletedTopic, handler)
-}
-
-func SubscribeUserQuotaSync(bus app.EventBus, handler func(context.Context, protocol.UserQuotaSync) error) (eventbus.Subscription, error) {
-	return Subscribe(bus, UserQuotaSyncTopic, handler)
 }
 
 func SubscribeSyncFullSyncRequested(bus app.EventBus, handler func(context.Context) error) (eventbus.Subscription, error) {

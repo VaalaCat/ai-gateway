@@ -20,15 +20,6 @@ type lifecycleWorkerOwner struct {
 
 func TestBillingWorkersConcurrentStartCloseUseOneLifecycleGate(t *testing.T) {
 	factories := map[string]func() lifecycleWorkerOwner{
-		"limit evaluator": func() lifecycleWorkerOwner {
-			owner := NewLimitEvaluator(nil, nil, zap.NewNop(), time.Hour)
-			return lifecycleWorkerOwner{
-				start:  owner.Start,
-				close:  owner.Close,
-				done:   owner.Done,
-				counts: owner.ResourceCounts,
-			}
-		},
 		"rebuild runner": func() lifecycleWorkerOwner {
 			owner := NewRebuildRunner(nil, zap.NewNop(), time.Hour)
 			return lifecycleWorkerOwner{

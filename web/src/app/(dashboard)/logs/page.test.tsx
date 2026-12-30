@@ -5,7 +5,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api/client";
 import { buildCompleteDateRange, dateStrToTs, tsToDateStr } from "@/lib/utils/date-range";
 import type { UsageLog } from "@/lib/types";
-import type { AccessorFnColumnDef } from "@tanstack/react-table";
+import type { AccessorFnColumnDef, CellContext, ColumnDef } from "@tanstack/react-table";
 import LogsPage from "./page";
 
 const state = vi.hoisted(() => ({
@@ -26,6 +26,11 @@ const state = vi.hoisted(() => ({
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
+}));
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/logs",
+  useRouter: () => ({ replace: vi.fn() }),
+  useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock("@/lib/auth", () => ({ useAuth: () => ({ isAdmin: true }) }));
 vi.mock("@/lib/api/channels", () => ({ useChannels: () => ({ data: { data: [] } }) }));
@@ -125,6 +130,23 @@ beforeEach(() => {
     isFetching: false,
     refetch: state.refetchInsights,
   };
+});
+
+it("filters by a source without expanding the row and clears that source when the user changes", async () => {
+  state.filterValues = { user_id: "2", plan_id: "1", request_id: "req-1" };
+  render(<LogsPage />);
+  expect(state.logsParams).toMatchObject({ user_id: 2, plan_id: 1, request_id: "req-1" });
+  const column = (state.dataTableProps?.columns as ColumnDef<UsageLog>[]).find((col) => col.id === "funding_source_id");
+  expect(column).toBeDefined();
+  const toggle = vi.fn();
+  const Cell = column!.cell as (ctx: CellContext<UsageLog, unknown>) => React.ReactNode;
+  render(<div onClick={toggle}><Cell {...({ row: { original: { user_id: 2, funding_source_id: 11, funding_source_name: "Pro", plan_id: 1 } } } as CellContext<UsageLog, unknown>)} /></div>);
+  await userEvent.click(screen.getByRole("button", { name: "Pro #11" }));
+  expect(toggle).not.toHaveBeenCalled();
+  expect(state.setFilterValues).toHaveBeenLastCalledWith({ funding_source_id: 11 });
+  const onChange = state.filterableToolbarProps?.onChange as (patch: Record<string, unknown>) => void;
+  onChange({ user_id: "3" });
+  expect(state.setFilterValues).toHaveBeenLastCalledWith({ user_id: "3", funding_source_id: undefined });
 });
 
 it("moves the shared date range into the page header without granularity", () => {

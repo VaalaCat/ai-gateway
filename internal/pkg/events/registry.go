@@ -26,10 +26,8 @@ func NewRegistry() TopicRegistry {
 	channelType := reflect.TypeOf(models.Channel{})
 	modelType := reflect.TypeOf(models.ModelConfig{})
 	agentType := reflect.TypeOf(models.Agent{})
-	userType := reflect.TypeOf(models.User{})
 	usageReportType := reflect.TypeOf(protocol.UsageReport{})
 	usageEntryType := reflect.TypeOf(protocol.UsageLogEntry{})
-	userQuotaSyncType := reflect.TypeOf(protocol.UserQuotaSync{})
 	syncPushType := reflect.TypeOf(protocol.SyncPushParams{})
 	emptyType := reflect.TypeOf(struct{}{})
 	apiServiceType := reflect.TypeOf(protocol.SyncedAPIService{})
@@ -59,8 +57,8 @@ func NewRegistry() TopicRegistry {
 			UsageReportedTopic.Value():  usageReportType,
 			UsageCompletedTopic.Value(): usageEntryType,
 
-			UserQuotaDepletedTopic.Value(): userType,
-			UserQuotaSyncTopic.Value():     userQuotaSyncType,
+			QuotaUsagesSyncTopic.Value(): reflect.TypeOf(protocol.QuotaUsagesSync{}),
+			BudgetChangedTopic.Value():   reflect.TypeOf(protocol.BudgetChanged{}),
 
 			SyncFullSyncRequestedTopic.Value(): emptyType,
 

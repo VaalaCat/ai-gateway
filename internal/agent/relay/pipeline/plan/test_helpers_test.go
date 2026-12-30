@@ -8,6 +8,7 @@ import (
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/trace"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
@@ -61,12 +62,10 @@ type stubAgentCache struct {
 	// privChannels: model → private channels，供 BYOK pool 测试使用。
 	privChannels map[string][]*protocol.SyncedPrivateChannel
 	settings     settings.AgentSettings
-	// modelConfigs / users 供 quotaFilter 测试注入可控定价与余额。
 	modelConfigs map[string]*models.ModelConfig
-	users        map[uint]*protocol.SyncedUser
-	// getUserCalls 记录 GetUser 被调用次数，供 quotaFilter 测试断言"未定价/全免费不读余额"。
-	getUserCalls int
-	getUser      func(context.Context, uint) *protocol.SyncedUser
+	budget       protocol.BudgetData
+	budgetCalls  int
+	budgetOwners []billing.QuotaOwner
 }
 
 func (c *stubAgentCache) Settings() settings.AgentSettings { return c.settings }
@@ -78,15 +77,10 @@ func (c *stubAgentCache) GetModelConfig(name string) *models.ModelConfig {
 	return c.modelConfigs[name]
 }
 
-func (c *stubAgentCache) GetUser(ctx context.Context, id uint) *protocol.SyncedUser {
-	c.getUserCalls++
-	if c.getUser != nil {
-		return c.getUser(ctx, id)
-	}
-	if c.users == nil {
-		return nil
-	}
-	return c.users[id]
+func (c *stubAgentCache) GetBudget(_ context.Context, owners []billing.QuotaOwner, _ time.Time) protocol.BudgetData {
+	c.budgetCalls++
+	c.budgetOwners = append([]billing.QuotaOwner(nil), owners...)
+	return c.budget
 }
 
 func (c *stubAgentCache) ResolveRouting(ctx context.Context, name string, owner protocol.RoutingOwner) *protocol.SyncedRouting {

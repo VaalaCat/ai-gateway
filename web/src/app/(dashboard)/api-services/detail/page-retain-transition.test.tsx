@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { APIRoute, APIService } from "@/lib/api/api-services";
 import { createTestQueryClient } from "@/test/render";
-import { APIServiceWorkspace } from "./page";
+import { APIServiceWorkspace } from "./workspace";
 
 const state = vi.hoisted(() => ({ revision: 0, params: new URLSearchParams("id=7&route=9") }));
 const navigation = vi.hoisted(() => ({ replace: vi.fn() }));

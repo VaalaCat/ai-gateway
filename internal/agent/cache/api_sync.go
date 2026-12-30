@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -50,6 +51,7 @@ type apiEntitySyncHandler interface {
 	objectID(any) (uint, error)
 	pageIDs(any) ([]uint, error)
 	append(any, any) any
+	restrictPage(*APIIndex, any) error
 	apply(*APIIndex, string, any) error
 	replace(*APIIndex, any) error
 	merge(any, []bufferedAPIPush, int64) (any, []bufferedAPIPush, error)
@@ -110,6 +112,20 @@ func (h typedAPIEntitySyncHandler[T]) apply(index *APIIndex, action string, valu
 	return h.applyFn(index, action, typed)
 }
 
+// restrictPage 将校验过的一页中明确收紧的配置应用到现有索引。
+func (h typedAPIEntitySyncHandler[T]) restrictPage(index *APIIndex, items any) error {
+	// 1. 只处理已返回的对象，不把未出现的对象当成删除。
+	return index.updateWhenChanged(func(next *apiSnapshot) (bool, error) {
+		changed := false
+		for _, value := range items.([]T) {
+			if restrictAPIConfig(next, value) {
+				changed = true
+			}
+		}
+		return changed, nil
+	})
+}
+
 func (h typedAPIEntitySyncHandler[T]) replace(index *APIIndex, values any) error {
 	typed, ok := values.([]T)
 	if !ok {
@@ -168,12 +184,14 @@ func (h typedAPIEntitySyncHandler[T]) merge(
 }
 
 type apiSyncCoordinator struct {
-	index    *APIIndex
-	handlers map[string]apiEntitySyncHandler
-	syncMu   sync.Mutex
-	stateMu  sync.Mutex
-	builders map[string]*apiEntitySyncBuilder
-	versions map[string]apiEntityVersionState
+	index         *APIIndex
+	handlers      map[string]apiEntitySyncHandler
+	syncMu        sync.Mutex
+	stateMu       sync.Mutex
+	builders      map[string]*apiEntitySyncBuilder
+	versions      map[string]apiEntityVersionState
+	refreshNeeded bool
+	refreshing    bool
 }
 
 func newAPISyncCoordinator(index *APIIndex) *apiSyncCoordinator {
@@ -236,8 +254,139 @@ func (c *apiSyncCoordinator) AllReady() bool {
 }
 
 func (c *apiSyncCoordinator) AnyDirty() bool {
-	return !c.AllReady()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.refreshNeeded || !c.AllReady()
 }
+
+// changeSession 作废旧会话的同步进度，保留已经发布的配置。
+func (c *apiSyncCoordinator) changeSession() {
+	// 1. 取消分页，丢弃会话内的推送版本。
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	for _, builder := range c.builders {
+		builder.failed = ErrControlSessionChanged
+		builder.cancel()
+	}
+	clear(c.versions)
+	c.refreshNeeded = c.refreshNeeded || c.AllReady()
+}
+
+// refreshAPIForSession 拉取五类配置和已有授权，再发布同一批数据。
+func (s *Syncer) refreshAPIForSession(ctx context.Context, expected *ControlSession) error {
+	// 1. 为本轮注册全部分页构建器，缓存当前会话的并发推送。
+	c := s.apiSync
+	if c == nil {
+		return nil
+	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	pullCtx, cleanup, err := s.controlSessionContext(ctx, expected)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	pullCtx, cancel := context.WithTimeout(pullCtx, 30*time.Second)
+	defer cancel()
+	builders := make(map[string]*apiEntitySyncBuilder, len(apiFullCacheEntities))
+	if err := s.withCurrentControlSession(expected, func() error {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
+		c.refreshNeeded = true
+		c.refreshing = true
+		s.Store.pauseAPIRoleLoads()
+		for _, entity := range apiFullCacheEntities {
+			builder := &apiEntitySyncBuilder{cancel: cancel, session: expected}
+			builders[entity] = builder
+			c.builders[entity] = builder
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	defer func() {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
+		c.refreshing = false
+		clear(c.builders)
+	}()
+
+	// 2. 并行核验已有授权和拉取配置。先收到的撤权立即更新正在使用的授权。
+	roles := s.Store.cachedAPIPrincipals()
+	defer s.Store.endAPIPermissionRefresh()
+	rolesDone := make(chan error, 1)
+	go func() {
+		err := s.refreshAPIRoleSets(pullCtx, expected, &roles)
+		rolesDone <- err
+		if err != nil {
+			cancel()
+		}
+	}()
+	var pagesErr error
+	var maxVersion int64
+	for _, entity := range apiFullCacheEntities {
+		builder := builders[entity]
+		items, version, err := c.pullSnapshot(pullCtx, s, expected, entity, c.handlers[entity], builder)
+		if err != nil {
+			pagesErr = err
+			cancel()
+			break
+		}
+		builder.items = items
+		maxVersion = max(maxVersion, version)
+	}
+	rolesErr := <-rolesDone
+	if rolesErr != nil && (pagesErr == nil || errors.Is(pagesErr, context.Canceled)) {
+		return rolesErr
+	}
+	if pagesErr != nil {
+		if errors.Is(pagesErr, errInvalidAPISnapshot) {
+			_ = s.withCurrentControlSession(expected, func() error {
+				c.markAllDirty()
+				return nil
+			})
+		}
+		return pagesErr
+	}
+	if cause := context.Cause(pullCtx); cause != nil {
+		return cause
+	}
+
+	// 3. 合并各实体的并发推送，一次发布完整配置和已核验授权。
+	return s.withCurrentControlSession(expected, func() error {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
+		next := NewAPIIndex()
+		versions := make(map[string]apiEntityVersionState, len(builders))
+		for _, entity := range apiFullCacheEntities {
+			builder := builders[entity]
+			if builder.failed != nil {
+				return builder.failed
+			}
+			if state, exists := c.versions[entity]; exists && builder.baseVersion < state.floor {
+				c.index.MarkDirty(entity)
+				return fmt.Errorf("%w: %s version went backwards: %d < %d", errInvalidAPISnapshot, entity, builder.baseVersion, state.floor)
+			}
+			state, err := mergeAPISnapshot(next, c.handlers[entity], builder)
+			if err != nil {
+				c.index.MarkDirty(entity)
+				return err
+			}
+			versions[entity] = state
+		}
+		if err := s.Store.publishAPIPermissions(next, &roles); err != nil {
+			return err
+		}
+		c.versions = versions
+		c.refreshNeeded = false
+		clear(c.builders)
+		c.refreshing = false
+		s.Store.AdvanceVersion(maxVersion)
+		return nil
+	})
+}
+
+var errInvalidAPISnapshot = errors.New("invalid API snapshot")
 
 func (c *apiSyncCoordinator) fullSync(
 	ctx context.Context,
@@ -258,7 +407,7 @@ func (c *apiSyncCoordinator) fullSync(
 	}
 	defer cancel()
 	defer c.clearBuilder(entity, builder)
-	items, maxVersion, err := c.pullSnapshot(pullCtx, session, entity, handler, builder)
+	items, maxVersion, err := c.pullSnapshot(pullCtx, nil, session, entity, handler, builder)
 	if err != nil {
 		return err
 	}
@@ -292,6 +441,7 @@ func (c *apiSyncCoordinator) beginBuilder(
 
 func (c *apiSyncCoordinator) pullSnapshot(
 	ctx context.Context,
+	syncer *Syncer,
 	session *ControlSession,
 	entity string,
 	handler apiEntitySyncHandler,
@@ -318,13 +468,13 @@ func (c *apiSyncCoordinator) pullSnapshot(
 		}
 		var response protocol.FullSyncResponse
 		if err := json.Unmarshal(result, &response); err != nil {
-			return nil, 0, err
+			return nil, 0, errors.Join(errInvalidAPISnapshot, err)
 		}
 		if response.SnapshotContract != protocol.APIFullSyncSnapshotContractV1 {
-			return nil, 0, fmt.Errorf("API full sync unsupported snapshot contract %q", response.SnapshotContract)
+			return nil, 0, fmt.Errorf("%w: API full sync unsupported snapshot contract %q", errInvalidAPISnapshot, response.SnapshotContract)
 		}
 		if !response.Keyset {
-			return nil, 0, errors.New("API full sync requires keyset snapshot")
+			return nil, 0, fmt.Errorf("%w: API full sync requires keyset snapshot", errInvalidAPISnapshot)
 		}
 		if !snapshotSet {
 			snapshotSet = true
@@ -335,17 +485,35 @@ func (c *apiSyncCoordinator) pullSnapshot(
 			builder.baseSet = true
 			c.stateMu.Unlock()
 		} else if response.SnapshotMaxID != snapshotMaxID || response.BaseVersion != baseVersion {
-			return nil, 0, errors.New("API full sync keyset snapshot changed between pages")
+			return nil, 0, fmt.Errorf("%w: API full sync keyset snapshot changed between pages", errInvalidAPISnapshot)
 		}
 		if response.Version > maxResponseVersion {
 			maxResponseVersion = response.Version
 		}
 		items, err := handler.decodeItems(response.Items)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, errors.Join(errInvalidAPISnapshot, err)
 		}
 		if err := validateAPISnapshotPage(handler, items, request.AfterID, response); err != nil {
-			return nil, 0, err
+			return nil, 0, errors.Join(errInvalidAPISnapshot, err)
+		}
+		if syncer != nil {
+			if err := syncer.withCurrentControlSession(session, func() error {
+				c.stateMu.Lock()
+				defer c.stateMu.Unlock()
+				if builder.failed != nil {
+					return builder.failed
+				}
+				if state, exists := c.versions[entity]; exists && baseVersion < state.floor {
+					return fmt.Errorf("%w: %s version went backwards: %d < %d", errInvalidAPISnapshot, entity, baseVersion, state.floor)
+				}
+				if !c.index.AllReady() {
+					return nil
+				}
+				return handler.restrictPage(c.index, items)
+			}); err != nil {
+				return nil, 0, err
+			}
 		}
 		allItems = handler.append(allItems, items)
 		if !response.HasMore {
@@ -432,21 +600,8 @@ func (c *apiSyncCoordinator) finalize(
 		if builder.failed != nil {
 			return builder.failed
 		}
-		finalItems, replayed, err := handler.merge(builder.items, builder.pushes, builder.baseVersion)
+		state, err := mergeAPISnapshot(c.index, handler, builder)
 		if err != nil {
-			return err
-		}
-		state := apiEntityVersionState{floor: builder.baseVersion, objects: make(map[uint]apiObjectVersion)}
-		for _, push := range replayed {
-			id, err := handler.objectID(push.value)
-			if err != nil {
-				return err
-			}
-			state.objects[id] = apiObjectVersion{
-				version: push.version, tombstone: push.action == events.ActionDelete,
-			}
-		}
-		if err := handler.replace(c.index, finalItems); err != nil {
 			return err
 		}
 		// behavior change: FullSync publishes the snapshot and its per-object
@@ -456,6 +611,25 @@ func (c *apiSyncCoordinator) finalize(
 		delete(c.builders, entity)
 		return nil
 	})
+}
+
+// mergeAPISnapshot 将分页数据和期间收到的推送装入目标索引。
+func mergeAPISnapshot(index *APIIndex, handler apiEntitySyncHandler, builder *apiEntitySyncBuilder) (apiEntityVersionState, error) {
+	// 1. 合并推送并记录对象版本。
+	finalItems, replayed, err := handler.merge(builder.items, builder.pushes, builder.baseVersion)
+	if err != nil {
+		return apiEntityVersionState{}, err
+	}
+	state := apiEntityVersionState{floor: builder.baseVersion, objects: make(map[uint]apiObjectVersion, len(replayed))}
+	for _, push := range replayed {
+		id, err := handler.objectID(push.value)
+		if err != nil {
+			return apiEntityVersionState{}, err
+		}
+		state.objects[id] = apiObjectVersion{version: push.version, tombstone: push.action == events.ActionDelete}
+	}
+	// 2. 替换该类配置。
+	return state, handler.replace(index, finalItems)
 }
 
 func (c *apiSyncCoordinator) applyPush(
@@ -504,6 +678,13 @@ func (c *apiSyncCoordinator) applyPush(
 			cancel()
 			return errAPIPushBufferOverflow
 		}
+		if c.refreshing {
+			// 旧配置继续使用期间，立即应用明确收紧的推送。
+			if err := c.applyAPIRestriction(params, value, handler); err != nil {
+				c.stateMu.Unlock()
+				return c.fail(params.Entity, err)
+			}
+		}
 		builder.pushes = append(builder.pushes, bufferedAPIPush{
 			action: params.Action, value: value, version: params.Version,
 		})
@@ -522,9 +703,20 @@ func (c *apiSyncCoordinator) applyPush(
 		return nil
 	}
 
-	if err := handler.apply(c.index, params.Action, value); err != nil {
+	var applyErr error
+	if c.refreshNeeded && c.index.AllReady() {
+		// 两轮刷新之间继续处理撤权；新增的配置等下一轮完整拉取。
+		if err := validateAPIAction(params.Action); err != nil {
+			applyErr = err
+		} else {
+			applyErr = c.applyAPIRestriction(params, value, handler)
+		}
+	} else {
+		applyErr = handler.apply(c.index, params.Action, value)
+	}
+	if applyErr != nil {
 		c.stateMu.Unlock()
-		return c.fail(params.Entity, err)
+		return c.fail(params.Entity, applyErr)
 	}
 	if state.objects == nil {
 		state.objects = make(map[uint]apiObjectVersion)
@@ -538,6 +730,62 @@ func (c *apiSyncCoordinator) applyPush(
 	syncer.Store.AdvanceVersion(params.Version)
 	c.stateMu.Unlock()
 	return nil
+}
+
+// applyAPIRestriction 将刷新期间的删除、禁用和角色撤销用于正在使用的配置。
+func (c *apiSyncCoordinator) applyAPIRestriction(params protocol.SyncPushParams, value any, handler apiEntitySyncHandler) error {
+	// 1. 删除或禁用从现有配置移除，角色仅保留更新前后共有的权限。
+	if params.Action == events.ActionDelete {
+		return handler.apply(c.index, params.Action, value)
+	}
+	return c.index.updateWhenChanged(func(next *apiSnapshot) (bool, error) {
+		return restrictAPIConfig(next, value), nil
+	})
+}
+
+// restrictAPIConfig 应用一个对象的限制，不发布该对象的新增数据。
+func restrictAPIConfig(next *apiSnapshot, value any) bool {
+	// 1. 按旧索引删除明确禁用的对象，或从旧角色移除已不再授予的权限。
+	switch updated := value.(type) {
+	case protocol.SyncedAPIService:
+		if old, ok := next.servicesByID[updated.ID]; ok && updated.Status != consts.StatusEnabled {
+			delete(next.servicesByID, old.ID)
+			delete(next.servicesBySlug, old.Slug)
+			return true
+		}
+	case protocol.SyncedAPIRoute:
+		if old, ok := next.routesByID[updated.ID]; ok && updated.Status != consts.StatusEnabled {
+			delete(next.routesByID, old.ID)
+			delete(next.routesByKey, apiRouteKey{serviceID: old.ServiceID, slug: old.Slug})
+			return true
+		}
+	case protocol.SyncedAPIUpstream:
+		if updated.Status != consts.StatusEnabled {
+			changed := false
+			for backendID, upstreams := range next.upstreamsByBackendID {
+				filtered := slices.DeleteFunc(upstreams, func(upstream protocol.SyncedAPIUpstream) bool {
+					return upstream.ID == updated.ID
+				})
+				if len(filtered) != len(upstreams) {
+					next.upstreamsByBackendID[backendID] = filtered
+					changed = true
+				}
+			}
+			return changed
+		}
+	case protocol.SyncedAPIRole:
+		if old, ok := next.rolesByID[updated.ID]; ok {
+			kept := slices.DeleteFunc(old.Permissions, func(grant protocol.APIPermissionGrant) bool {
+				return !slices.Contains(updated.Permissions, grant)
+			})
+			if len(kept) != len(old.Permissions) {
+				old.Permissions = kept
+				next.rolesByID[updated.ID] = old
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *apiSyncCoordinator) fail(entity string, failure error) error {

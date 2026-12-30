@@ -15,6 +15,7 @@ import (
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/attemptexec"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/backend/common"
+	"github.com/VaalaCat/ai-gateway/internal/agent/relay/pipeline/publish"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/trace"
 	"github.com/VaalaCat/ai-gateway/internal/config"
@@ -1168,6 +1169,61 @@ func TestExecutorExecutionAgentIDClearsWhenFinalAttemptFailsBeforeDispatch(t *te
 
 	require.True(t, rctx.State.Execution.ProviderDispatched, "historical dispatch remains observable")
 	require.Empty(t, rctx.State.Execution.ExecutionAgentID, "final pre-dispatch failure cannot claim source")
+}
+
+func TestUsageLastDispatchedAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		aDispatched, bDispatched bool
+		channel                  uint
+	}{
+		{name: "second dispatch wins", aDispatched: true, bDispatched: true, channel: 2},
+		{name: "second rejected before dispatch", aDispatched: true, channel: 1},
+		{name: "neither dispatched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := portAttemptWithIdentity(state.SourceAdmin, 1, "a")
+			b := portAttemptWithIdentity(state.SourceAdmin, 2, "b")
+			a.Channel.PriceRatio, b.Channel.PriceRatio = 2, 3
+			first := retryablePortOutcome("target-a")
+			first.ProviderDispatched = tc.aDispatched
+			first.Result.PromptTokens, first.Result.CacheReadTokens = 11, 12
+			second := successfulPortOutcome("target-b")
+			second.Result.PromptTokens = 21
+			if !tc.bDispatched {
+				second = retryablePortOutcome("target-b")
+				second.ProviderDispatched = false
+				second.Result.Err = errors.New("final error")
+			}
+			rctx := portExecutorContext(a, b)
+			rctx.Input.StartTime = time.Unix(123456, 0)
+			rctx.Input.UserInfo = &app.UserInfo{UserID: 5, GroupID: 7}
+			routes := &recordingRouteBuilder{routes: []AttemptRoute{remotePortRoute(false, "target-a"), remotePortRoute(false, "target-b")}}
+			(&Executor{SourceAgentID: "source", Routes: routes, Remote: &recordingRemoteExecutor{outcomes: []AttemptOutcome{first, second}}}).Run(rctx)
+			entry := publish.ProjectUsageEntry(rctx)
+			require.Equal(t, rctx.Input.StartTime.Unix(), entry.StartedAt)
+			require.EqualValues(t, 7, entry.GroupID)
+			require.True(t, entry.ProviderDispatchKnown)
+			require.Equal(t, tc.aDispatched || tc.bDispatched, entry.ProviderDispatched)
+			require.Len(t, entry.FallbackChain, 2)
+			if !tc.bDispatched {
+				require.Equal(t, "final error", entry.ErrorMessage)
+			}
+			if tc.channel == 0 {
+				return
+			}
+			require.Equal(t, tc.channel, entry.ChannelID)
+			if tc.channel == 1 {
+				require.Equal(t, "a", entry.ModelName)
+				require.Equal(t, 2.0, entry.PriceRatio)
+				require.Equal(t, 11, entry.PromptTokens)
+				require.Equal(t, 12, entry.CacheReadTokens)
+				require.NotNil(t, entry.ExecutionAgentID)
+				require.Equal(t, "target-a", *entry.ExecutionAgentID)
+				require.Equal(t, b.Channel.ID, publish.ProjectInflightEntry(rctx).ChannelID)
+			}
+		})
+	}
 }
 
 // behavior change: route lookup is scoped to the current business attempt.

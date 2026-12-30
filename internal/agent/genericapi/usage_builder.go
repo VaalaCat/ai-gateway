@@ -37,6 +37,9 @@ func (b *UsageBuilder) Build(execution APIExecution) protocol.APIUsageEntry {
 	if b != nil && b.now != nil {
 		entry.Timestamp = b.now().Unix()
 	}
+	if !execution.StartedAt.IsZero() {
+		entry.StartedAt = execution.StartedAt.Unix()
+	}
 	projectAPIRequest(&entry, execution.Request)
 	if execution.Err != nil {
 		gateway := gatewayErrorFor(execution.Err)
@@ -61,6 +64,7 @@ func projectAPIRequest(entry *protocol.APIUsageEntry, rc *RequestContext) {
 		return
 	}
 	entry.RequestID, entry.UserID, entry.TokenID, entry.TokenName = rc.RequestID, rc.UserID, rc.TokenID, rc.TokenName
+	entry.GroupID = rc.GroupID
 	entry.APIServiceID, entry.APIRouteID = rc.Service.ID, rc.Route.ID
 	entry.ServiceName, entry.RouteName = rc.Service.Name, rc.Route.Slug
 	entry.Protocol, entry.Subpath = rc.Protocol, rc.Subpath

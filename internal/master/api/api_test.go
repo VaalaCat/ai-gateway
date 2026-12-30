@@ -19,6 +19,7 @@ import (
 
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master"
 	"github.com/VaalaCat/ai-gateway/internal/master/api/middleware"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -2104,17 +2105,17 @@ func TestAdminUpdateQuotaOverflowDoesNotBreakLogin(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &user))
 	require.NotZero(t, user.ID)
 
-	require.NoError(t, srv.DB.Model(&models.User{}).Where("id = ?", user.ID).
-		Update("quota", int64(math.MaxInt64-1)).Error)
+	require.NoError(t, dao.NewAdminMutation(dao.NewContext(srv.App)).Billing().AdjustWallet(user.ID, math.MaxInt64-1))
 
 	w = reqHelper(srv, adminToken, http.MethodPut,
 		fmt.Sprintf("/api/admin/users/%d/quota", user.ID), map[string]any{"delta": 2})
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-	assert.Equal(t, "quota out of range", jsonBody(t, w)["error"])
+	assert.Equal(t, "invalid quota", jsonBody(t, w)["message"])
+	assert.Equal(t, "invalid_quota", jsonBody(t, w)["code"])
 
 	var quota int64
 	var storageType string
-	row := srv.DB.Raw("SELECT quota, typeof(quota) FROM users WHERE id = ?", user.ID).Row()
+	row := srv.DB.Raw(`SELECT q."limit", typeof(q."limit") FROM quotas q JOIN funding_sources f ON f.id = q.owner_id WHERE f.is_wallet = 1 AND f.user_id = ?`, user.ID).Row()
 	require.NoError(t, row.Scan(&quota, &storageType))
 	require.Equal(t, int64(math.MaxInt64-1), quota)
 	require.Equal(t, "integer", storageType)
@@ -2139,17 +2140,17 @@ func TestAdminUpdateQuotaClassifiesDatabaseErrors(t *testing.T) {
 		require.Equal(t, consts.ErrNotFound, jsonBody(t, w)["error"])
 	})
 
-	t.Run("lookup failure is 500", func(t *testing.T) {
+	t.Run("lookup failure is 503", func(t *testing.T) {
 		srv, adminToken := setup(t)
 		user := models.User{Username: "quota-lookup-failure", Password: "hash", Role: 1}
-		require.NoError(t, srv.DB.Create(&user).Error)
+		require.NoError(t, dao.NewAdminMutation(dao.NewContext(srv.App)).User().CreateWithWallet(&user))
 
 		failure := errors.New("query failed secret-database-detail")
 		processor := srv.DB.Callback().Query()
 		fired := false
 		const callbackName = "test:quota_lookup_failure"
 		require.NoError(t, processor.Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
-			if fired || testCallbackTableName(tx) != "users" {
+			if fired || testCallbackTableName(tx) != "funding_sources" {
 				return
 			}
 			fired = true
@@ -2161,22 +2162,25 @@ func TestAdminUpdateQuotaClassifiesDatabaseErrors(t *testing.T) {
 			fmt.Sprintf("/api/admin/users/%d/quota", user.ID), map[string]any{"delta": 0})
 
 		require.True(t, fired)
-		require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
-		require.Equal(t, "get user failed", jsonBody(t, w)["error"])
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+		require.Equal(t, "billing is unavailable", jsonBody(t, w)["message"])
+		require.Equal(t, "billing_unavailable", jsonBody(t, w)["code"])
 		require.NotContains(t, w.Body.String(), "secret-database-detail")
 	})
 
-	t.Run("mutation failure is 500", func(t *testing.T) {
+	t.Run("mutation failure is 503", func(t *testing.T) {
 		srv, adminToken := setup(t)
-		user := models.User{Username: "quota-mutation-failure", Password: "hash", Role: 1, Quota: 7}
-		require.NoError(t, srv.DB.Create(&user).Error)
+		user := models.User{Username: "quota-mutation-failure", Password: "hash", Role: 1}
+		m := dao.NewAdminMutation(dao.NewContext(srv.App))
+		require.NoError(t, m.User().CreateWithWallet(&user))
+		require.NoError(t, m.Billing().AdjustWallet(user.ID, 7))
 
 		failure := errors.New("update failed secret-database-detail")
 		processor := srv.DB.Callback().Update()
 		fired := false
 		const callbackName = "test:quota_mutation_failure"
 		require.NoError(t, processor.Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
-			if fired || testCallbackTableName(tx) != "users" {
+			if fired || testCallbackTableName(tx) != "quotas" {
 				return
 			}
 			fired = true
@@ -2188,13 +2192,14 @@ func TestAdminUpdateQuotaClassifiesDatabaseErrors(t *testing.T) {
 			fmt.Sprintf("/api/admin/users/%d/quota", user.ID), map[string]any{"delta": 1})
 
 		require.True(t, fired)
-		require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
-		require.Equal(t, "update quota failed", jsonBody(t, w)["error"])
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+		require.Equal(t, "billing is unavailable", jsonBody(t, w)["message"])
+		require.Equal(t, "billing_unavailable", jsonBody(t, w)["code"])
 		require.NotContains(t, w.Body.String(), "secret-database-detail")
 
-		var quota int64
-		require.NoError(t, srv.DB.Model(&models.User{}).Select("quota").Where("id = ?", user.ID).Scan(&quota).Error)
-		require.Equal(t, int64(7), quota)
+		wallets, err := dao.NewAdminQuery(dao.NewContext(srv.App)).Billing().WalletBalances([]uint{user.ID})
+		require.NoError(t, err)
+		require.Equal(t, int64(7), wallets[user.ID].Remaining)
 	})
 }
 
@@ -2221,16 +2226,49 @@ func TestAdminUserUpdateRejectsQuotaFields(t *testing.T) {
 				UsedQuota: 3,
 			}
 			require.NoError(t, srv.DB.Create(&user).Error)
+			_, err := dao.NewAdminMutation(dao.NewContext(srv.App)).Billing().EnsureWallet(user.ID, 10, 3)
+			require.NoError(t, err)
 
 			path := fmt.Sprintf("/api/admin/users/%d", user.ID)
 			w := reqHelper(srv, adminToken, http.MethodPut, path, map[string]any{field: 99})
 
-			var saved models.User
-			require.NoError(t, srv.DB.First(&saved, user.ID).Error)
+			wallets, err := dao.NewAdminQuery(dao.NewContext(srv.App)).Billing().WalletBalances([]uint{user.ID})
+			require.NoError(t, err)
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-			assert.Equal(t, int64(7), saved.Quota, w.Body.String())
-			assert.Equal(t, int64(3), saved.UsedQuota, w.Body.String())
+			assert.Equal(t, dao.WalletBalance{Remaining: 7, Used: 3}, wallets[user.ID], w.Body.String())
 		})
+	}
+}
+
+func TestAdminUpdateUserSyncsPermissionsWhenWalletReadFails(t *testing.T) {
+	srv := setupTestMaster(t)
+	require.NoError(t, srv.InitAdminUser("admin", "admin123"))
+	token := loginHelper(t, srv, "admin", "admin123")
+	user := models.User{Username: "group-change", GroupID: 1}
+	group := models.UserGroup{Name: "new-group"}
+	require.NoError(t, srv.DB.Create(&user).Error)
+	require.NoError(t, srv.DB.Create(&group).Error)
+	groupSync := make(chan protocol.SyncedUser, 1)
+	roleSync := make(chan protocol.APIRoleSetInvalidate, 1)
+	bus := srv.App.GetEventBus()
+	_, err := events.Subscribe(bus, events.UserSyncUpdateTopic, func(_ context.Context, u protocol.SyncedUser) error { groupSync <- u; return nil })
+	require.NoError(t, err)
+	_, err = events.Subscribe(bus, events.UserAPIRolesSyncedTopic, func(_ context.Context, r protocol.APIRoleSetInvalidate) error { roleSync <- r; return nil })
+	require.NoError(t, err)
+	require.NoError(t, srv.DB.Migrator().DropTable(&models.Quota{}))
+	w := reqHelper(srv, token, http.MethodPut, fmt.Sprintf("/api/admin/users/%d", user.ID), map[string]any{"group_id": group.ID})
+	require.Equal(t, 500, w.Code, w.Body.String())
+	select {
+	case got := <-groupSync:
+		require.Equal(t, group.ID, got.GroupID)
+	case <-time.After(time.Second):
+		t.Fatal("没有同步用户组")
+	}
+	select {
+	case got := <-roleSync:
+		require.Equal(t, user.ID, got.PrincipalID)
+	case <-time.After(time.Second):
+		t.Fatal("没有使用户 API 角色失效")
 	}
 }
 

@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useAuth } from "@/lib/auth";
 import { api } from "./client";
 
 export interface LogsTotals {
@@ -28,8 +29,9 @@ export function useLogsInsights(
   params: { start: number; end: number },
   options?: { enabled?: boolean; refetchKey?: number },
 ) {
+  const { user, isAdmin } = useAuth();
   return useQuery({
-    queryKey: ["logs-insights", params, options?.refetchKey ?? 0],
+    queryKey: ["logs-insights", user?.user_id, isAdmin, params, options?.refetchKey ?? 0],
     queryFn: () =>
       api.get<LogsInsightsResponse>(
         `/logs/insights?start=${params.start}&end=${params.end}`,

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	corebilling "github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/eventbus"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
@@ -13,8 +14,7 @@ import (
 
 // TestApplyChannelPriceRatio_Discount 验证 0.8 折逐桶生效,total = 四桶之和。
 func TestApplyChannelPriceRatio_Discount(t *testing.T) {
-	in, out, cr, cw, total, ratio := applyChannelPriceRatio(
-		protocol.UsageLogEntry{PriceRatio: 0.8}, 100, 200, 300, 400)
+	in, out, cr, cw, total, ratio := modelCostsForTest(0.8, false, 100, 200, 300, 400)
 	if ratio != 0.8 {
 		t.Fatalf("ratio = %v, want 0.8", ratio)
 	}
@@ -28,8 +28,7 @@ func TestApplyChannelPriceRatio_Discount(t *testing.T) {
 
 // TestApplyChannelPriceRatio_ZeroIsFullPrice 验证 ratio=0(旧 agent/未配)归一到 1.0,成本不变。
 func TestApplyChannelPriceRatio_ZeroIsFullPrice(t *testing.T) {
-	in, out, cr, cw, total, ratio := applyChannelPriceRatio(
-		protocol.UsageLogEntry{PriceRatio: 0}, 100, 200, 300, 400)
+	in, out, cr, cw, total, ratio := modelCostsForTest(0, false, 100, 200, 300, 400)
 	if ratio != 1.0 {
 		t.Fatalf("ratio = %v, want 1.0 (0 means full price)", ratio)
 	}
@@ -41,8 +40,7 @@ func TestApplyChannelPriceRatio_ZeroIsFullPrice(t *testing.T) {
 // TestApplyChannelPriceRatio_TotalClosed 防漂移:逐桶截断后 total 必须 == 四桶和,
 // 而非单独对原 total 打折再截断。inputs 选得让两种算法差 1。
 func TestApplyChannelPriceRatio_TotalClosed(t *testing.T) {
-	in, out, cr, cw, total, _ := applyChannelPriceRatio(
-		protocol.UsageLogEntry{PriceRatio: 0.1}, 999, 1000, 1001, 1002)
+	in, out, cr, cw, total, _ := modelCostsForTest(0.1, false, 999, 1000, 1001, 1002)
 	if got, want := in+out+cr+cw, int64(399); got != want {
 		t.Fatalf("per-bucket sum = %d, want %d", got, want)
 	}
@@ -89,6 +87,7 @@ func TestSettleOne_AdminChannelRatio_ZeroIsFullPrice(t *testing.T) {
 	logger, _ := zap.NewDevelopment()
 
 	db.Create(&models.User{Username: "bob", Password: "x", Role: 1, Status: 1, Quota: 1000000})
+	seedSettlementWallet(t, db, 1, 1_000_000)
 	db.Create(&models.ModelConfig{ModelName: "gpt-4o", InputPrice: 5.0, OutputPrice: 15.0, Status: 1})
 
 	settler := newTestSettler(appProv, bus, logger)
@@ -110,9 +109,14 @@ func TestSettleOne_AdminChannelRatio_ZeroIsFullPrice(t *testing.T) {
 	if ul.PriceRatio != 1 {
 		t.Fatalf("price_ratio recorded = %v, want 1 (normalized from 0)", ul.PriceRatio)
 	}
-	var u models.User
-	db.First(&u, 1)
-	if u.Quota == 1000000 {
-		t.Fatalf("quota should be deducted at full price; still %d", u.Quota)
+	if balance := walletForTest(t, db, 1); balance.Remaining != 999875 || balance.Used != 125 {
+		t.Fatalf("wallet = %+v, want remaining 999875 and used 125", balance)
 	}
+}
+
+func modelCostsForTest(ratio float64, byok bool, p, c, r, w int64) (int64, int64, int64, int64, int64, float64) {
+	pricing := corebilling.Pricing{PriceRatio: ratio, BYOK: byok, BYOKMode: corebilling.BYOKServiceFee, BYOKServiceFeeRatio: ratio, InputPrice: 10, OutputPrice: 10, CacheReadPrice: 10, CacheWritePrice: 10}
+	settled, _ := corebilling.Settle(corebilling.Request{Kind: corebilling.RequestModel, Pricing: pricing}, corebilling.Usage{Dispatched: true, PromptTokens: p, CompletionTokens: c, CacheReadTokens: r, CacheWriteTokens: w}, corebilling.BudgetRules{}, nil)
+	v := settled.Costs
+	return v.InputCost, v.OutputCost, v.CacheReadCost, v.CacheWriteCost, v.TotalCost, v.PriceRatio
 }

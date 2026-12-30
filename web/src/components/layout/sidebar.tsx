@@ -18,6 +18,7 @@ import {
   Megaphone,
   MessageSquare,
   Network,
+  Package,
   Route,
   ScrollText,
   Server,
@@ -121,6 +122,7 @@ function AdminSection({
 export function AppSidebar() {
   const pathname = usePathname();
   const t = useTranslations("nav");
+  const budget = useTranslations("budget");
   const { user, isAdmin } = useAuth();
   const { data: publicConfig } = usePublicConfig();
   const { data: capabilities } = useCapabilities(user?.user_id);
@@ -157,6 +159,7 @@ export function AppSidebar() {
           defaultOpen: true,
           items: [
             { label: t("users"), icon: Users, href: "/users" },
+            { label: budget("planAdmin"), icon: Package, href: "/admin/plans" },
             { label: t("userGroups"), icon: Users2, href: "/groups" },
             {
               label: t("tokenTemplates"),

@@ -31,6 +31,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/agent/reporter"
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/eventbus"
@@ -553,6 +554,8 @@ func testEmbeddedRelay(t *testing.T, streamAvailable bool) {
 	// 预置本地通用 API 路由和调用权限，再启动真实内嵌 agent。
 	apiUser := models.User{Username: "embedded-api-user", Quota: 100_000}
 	require.NoError(t, srv.DB.Create(&apiUser).Error)
+	_, err = dao.NewAdminMutation(dao.NewContext(srv.App)).Billing().EnsureWallet(apiUser.ID, 100_000, 0)
+	require.NoError(t, err)
 	apiToken := models.Token{
 		UserID:      apiUser.ID,
 		Key:         "sk-" + strings.Repeat("e", 40),
@@ -1156,6 +1159,8 @@ func TestUsageTakeoverRollingUpdate(t *testing.T) {
 	} {
 		require.NoError(t, masterSrv.DB.Create(row).Error)
 	}
+	_, err = dao.NewAdminMutation(dao.NewContext(masterSrv.App)).Billing().EnsureWallet(payer.ID, 100, 0)
+	require.NoError(t, err)
 	var allowUsage atomic.Bool
 	var attempts, accepted atomic.Int32
 	masterHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1249,7 +1254,7 @@ func TestUsageTakeoverRollingUpdate(t *testing.T) {
 	var ids []string
 	require.NoError(t, masterSrv.DB.Model(&models.BillingLog{}).Where("user_id = ?", payer.ID).Pluck("request_id", &ids).Error)
 	require.ElementsMatch(t, []string{"lost-receipt", "old-backlog", "new-usage"}, ids)
-	var paid models.User
-	require.NoError(t, masterSrv.DB.First(&paid, payer.ID).Error)
-	require.EqualValues(t, 97, paid.Quota)
+	balances, err := dao.NewAdminQuery(dao.NewContext(masterSrv.App)).Billing().WalletBalances([]uint{payer.ID})
+	require.NoError(t, err)
+	require.Equal(t, dao.WalletBalance{Remaining: 97, Used: 3}, balances[payer.ID])
 }

@@ -16,7 +16,6 @@ type application struct {
 	hub            Hub
 	publisher      Publisher
 	settler        Settler
-	quotaChecker   QuotaChecker
 	store          Store
 	syncer         Syncer
 	wsBridge       WSBridge
@@ -54,8 +53,6 @@ func (a *application) GetPublisher() Publisher                    { return a.pub
 func (a *application) SetPublisher(p Publisher)                   { a.publisher = p }
 func (a *application) GetSettler() Settler                        { return a.settler }
 func (a *application) SetSettler(s Settler)                       { a.settler = s }
-func (a *application) GetQuotaChecker() QuotaChecker              { return a.quotaChecker }
-func (a *application) SetQuotaChecker(q QuotaChecker)             { a.quotaChecker = q }
 func (a *application) GetAgentServer() AgentServer                { return a.agentServer }
 func (a *application) SetAgentServer(s AgentServer)               { a.agentServer = s }
 func (a *application) GetStore() Store                            { return a.store }

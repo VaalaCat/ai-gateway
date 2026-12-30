@@ -15,6 +15,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/agent/cache"
 	relayplan "github.com/VaalaCat/ai-gateway/internal/agent/relay/pipeline/plan"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
@@ -38,7 +39,8 @@ func TestHandlerUsesAgentPlannerQuotaFactsInsteadOfDAOAvailability(t *testing.T)
 		Models: "gpt-4o",
 	})
 	store.SetModelConfig(&models.ModelConfig{ModelName: "gpt-4o", InputPrice: 1})
-	store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2, Quota: 10})
+	store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2})
+	store.ApplyBudget(protocol.BudgetData{Owners: billing.Request{UserID: 7, GroupID: 2, TokenID: 23, ChannelID: 11}.QuotaOwners()})
 	store.LoadSettings([]models.Setting{
 		{Key: consts.SettingKeyMinQuotaReserve, Value: "100"},
 		{Key: consts.SettingKeyBYOKBillingMode, Value: consts.BYOKBillingModeServiceFee},

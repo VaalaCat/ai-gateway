@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master"
 	"github.com/VaalaCat/ai-gateway/internal/master/api/oauth"
 	"github.com/VaalaCat/ai-gateway/internal/models"
+	"github.com/stretchr/testify/require"
 )
 
 func postRegister(t *testing.T, srv *master.Server, ticket string) *httptest.ResponseRecorder {
@@ -23,7 +25,7 @@ func postRegister(t *testing.T, srv *master.Server, ticket string) *httptest.Res
 	return w
 }
 
-func TestRegister_Success(t *testing.T) {
+func TestRegister_SuccessAndNewUserWallet(t *testing.T) {
 	srv := setupMaster(t)
 	srv.DB.Create(&models.Setting{Key: "oauth_auto_create", Value: "true"})
 	srv.DB.Create(&models.OAuthProvider{Name: "github", DisplayName: "GH", Enabled: true})
@@ -56,6 +58,9 @@ func TestRegister_Success(t *testing.T) {
 	if u.PasswordSet {
 		t.Fatal("auto-created user should have PasswordSet=false")
 	}
+	balances, err := dao.NewAdminQuery(dao.NewContext(srv.App)).Billing().WalletBalances([]uint{u.ID})
+	require.NoError(t, err)
+	require.Equal(t, map[uint]dao.WalletBalance{u.ID: {}}, balances)
 }
 
 func TestRegister_TicketInvalid(t *testing.T) {

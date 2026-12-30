@@ -15,7 +15,7 @@ export const SECTION_FIELDS: Record<SectionId, ReadonlyArray<keyof ChannelForm>>
   meta: ["name", "key", "base_url", "tag", "remark", "use_legacy_adaptor"],
   routing: [
     "status", "weight", "priority", "models", "test_model",
-    "supported_api_types", "limit", "auto_ban",
+    "supported_api_types", "disable_at", "quotas", "auto_ban",
   ],
   affinity: ["affinity"],
   processing: [

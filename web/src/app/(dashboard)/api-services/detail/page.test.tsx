@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { APIBackend, APIRoute } from "@/lib/api/api-services";
 import { ApiError } from "@/lib/api/client";
-import APIServiceDetailPage, { patchRouteTableURL, readRouteTableURLState } from "./page";
+import APIServiceDetailPage from "./page";
+import { patchRouteTableURL, readRouteTableURLState } from "./workspace";
 
 const route = (overrides: Partial<APIRoute> = {}): APIRoute => ({
   id: 9, api_service_id: 7, backend_id: 17, slug: "forecast", protocols: ["http"],

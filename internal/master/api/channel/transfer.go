@@ -107,6 +107,10 @@ func exportAdminChannels(
 	if err != nil {
 		return channelfile.Envelope[channelfile.AdminChannel]{}, err
 	}
+	q := dao.NewAdminQuery(dao.NewContextWithContext(c.App, c.RequestContext()))
+	if err := loadChannelQuotas(q, rows, time.Now()); err != nil {
+		return channelfile.Envelope[channelfile.AdminChannel]{}, api.InternalError("load channel quotas failed", err)
+	}
 	files := make([]channelfile.AdminChannel, 0, len(rows))
 	for i := range rows {
 		file, err := adminChannelToFile(rows[i])
@@ -201,7 +205,7 @@ func adminChannelToFile(channel models.Channel) (channelfile.AdminChannel, error
 		Remark: channel.Remark, TestModel: channel.TestModel, AutoBan: channel.AutoBan,
 		StatusCodeMapping: channel.StatusCodeMapping, OtherSettings: channel.OtherSettings,
 		DisableKeepalive: channel.DisableKeepalive, Resilience: channel.Resilience.Data(),
-		PriceRatio: channel.PriceRatio, Free: channel.Free, Limit: channel.Limit.Data(),
+		PriceRatio: channel.PriceRatio, Free: channel.Free, DisableAt: channel.DisableAt, Quotas: channel.Quotas,
 		Affinity: channel.Affinity.Data(), Auth: channel.Auth.Data().Clone(),
 	}, nil
 }
@@ -265,7 +269,7 @@ func adminFileToCreateInput(file channelfile.AdminChannel, name string) AdminCha
 		Remark: file.Remark, TestModel: file.TestModel, AutoBan: file.AutoBan,
 		StatusCodeMapping: file.StatusCodeMapping, OtherSettings: file.OtherSettings,
 		DisableKeepalive: file.DisableKeepalive, Resilience: file.Resilience,
-		PriceRatio: file.PriceRatio, Free: file.Free, Limit: file.Limit, Affinity: file.Affinity,
+		PriceRatio: file.PriceRatio, Free: file.Free, DisableAt: file.DisableAt, Quotas: file.Quotas, Affinity: file.Affinity,
 	}
 }
 

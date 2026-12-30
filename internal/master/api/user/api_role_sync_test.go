@@ -16,6 +16,7 @@ import (
 
 func TestUserRoleFactsPublishAfterCommittedRoleOrGroupChange(t *testing.T) {
 	db := setupUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}))
 	require.NoError(t, models.SeedDefaultUserGroup(db))
 	group := models.UserGroup{Name: "role-group"}
 	require.NoError(t, db.Create(&group).Error)

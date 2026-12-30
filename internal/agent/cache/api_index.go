@@ -47,8 +47,34 @@ type apiSnapshot struct {
 }
 
 type APIIndex struct {
-	mu       sync.Mutex
-	snapshot atomic.Pointer[apiSnapshot]
+	mu                   sync.RWMutex
+	snapshot             atomic.Pointer[apiSnapshot]
+	permissionGeneration uint64
+}
+
+// permissionRevision 读取配置和授权共用的代号。
+func (i *APIIndex) permissionRevision() uint64 {
+	// 1. 等待正在发布的索引写入后读取代号。
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.permissionGeneration
+}
+
+// advancePermissionRevision 记录索引外发生的显式权限变化。
+func (i *APIIndex) advancePermissionRevision() {
+	// 1. 在同一个索引代号上记录权限变化。
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.permissionGeneration++
+}
+
+// publishPermissionChange 发布索引外的权限变化，并同步更新代号。
+func (i *APIIndex) publishPermissionChange(publish func()) {
+	// 1. 在同一锁内发布新资料和代号。
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	publish()
+	i.permissionGeneration++
 }
 
 func NewAPIIndex() *APIIndex {
@@ -80,6 +106,20 @@ func (i *APIIndex) AllReady() bool {
 
 func (i *APIIndex) AnyDirty() bool {
 	return !i.AllReady()
+}
+
+// ReplaceComplete 发布五类已经拉齐的 API 配置，保留 APIIndex 本身。
+func (i *APIIndex) ReplaceComplete(next *APIIndex) error {
+	// 1. 只有五类配置都就绪才发布整个快照。
+	snapshot := next.load()
+	if err := requireAPISnapshotReady(snapshot); err != nil {
+		return err
+	}
+	i.mu.Lock()
+	i.snapshot.Store(snapshot)
+	i.permissionGeneration++
+	i.mu.Unlock()
+	return nil
 }
 
 func requireAPISnapshotReady(snapshot *apiSnapshot) error {
@@ -375,13 +415,21 @@ func validateAPIAction(action string) error {
 }
 
 func (i *APIIndex) update(change func(*apiSnapshot) error) error {
+	return i.updateWhenChanged(func(next *apiSnapshot) (bool, error) { return true, change(next) })
+}
+
+// updateWhenChanged 仅在配置发生变化时发布新代。
+func (i *APIIndex) updateWhenChanged(change func(*apiSnapshot) (bool, error)) error {
+	// 1. 在同一锁内检查变化并发布。
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	next := cloneAPISnapshot(i.load())
-	if err := change(next); err != nil {
+	changed, err := change(next)
+	if err != nil || !changed {
 		return err
 	}
 	i.snapshot.Store(next)
+	i.permissionGeneration++
 	return nil
 }
 

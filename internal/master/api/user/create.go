@@ -38,7 +38,7 @@ func (h *Handler) Create(c *app.Context, req CreateRequest) (api.Created[models.
 		user.Role = 1
 	}
 
-	if err := m.User().Create(&user); err != nil {
+	if err := m.User().CreateWithWallet(&user); err != nil {
 		return api.Created[models.User]{}, api.ConflictError(err.Error(), err)
 	}
 	user.Password = ""

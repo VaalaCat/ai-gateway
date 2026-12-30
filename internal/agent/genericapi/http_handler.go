@@ -76,6 +76,9 @@ func (h *HTTPHandler) Serve(ctx context.Context, rc *RequestContext) (returnErr 
 	}()
 	lease, err := h.picker.Pick(rc.Route.BackendID, apiattempt.APIProtocolHTTP, rc.RequestID)
 	if err != nil {
+		if generationErr := rc.checkPermissionGeneration(); generationErr != nil {
+			return generationErr
+		}
 		result.ErrorStage, result.ErrorCode = "upstream_pick", CodeUnavailable
 		executionErr = err
 		return err
@@ -96,6 +99,9 @@ func (h *HTTPHandler) Serve(ctx context.Context, rc *RequestContext) (returnErr 
 	rc.UpstreamName = lease.Upstream.Name
 	limiterPermit, err := h.acquireUpstreamLimiter(ctx, rc, lease.Upstream.ID)
 	if err != nil {
+		if generationErr := rc.checkPermissionGeneration(); generationErr != nil {
+			return generationErr
+		}
 		mergeRateLimitResult(result, rateLimitResult(err))
 		result.ErrorStage, result.ErrorCode = "limiter", ErrorCode(err)
 		return err
@@ -141,7 +147,7 @@ func (h *HTTPHandler) execute(
 	result *apiattempt.APIExecutionResult,
 	traceCapture *executionAPITraceCapture,
 	startedAt time.Time,
-) error {
+) (returnErr error) {
 	if err := enableLocalHTTPFullDuplex(rc.Context.Writer); err != nil {
 		result.ErrorStage = "response_setup"
 		return err
@@ -150,6 +156,9 @@ func (h *HTTPHandler) execute(
 		Request: rc.Context.Request, Route: rc.Route, Upstream: lease.Upstream,
 		Subpath: rc.Subpath, RawQuery: rc.Context.Request.URL.RawQuery,
 	})
+	if generationErr := rc.checkPermissionGeneration(); generationErr != nil {
+		return generationErr
+	}
 	if err != nil {
 		result.ErrorStage = "request_build"
 		return err
@@ -160,12 +169,14 @@ func (h *HTTPHandler) execute(
 	stopClose := context.AfterFunc(ctx, func() { _ = body.Close() })
 	defer func() {
 		stopClose()
-		_ = body.Close()
+		if !errors.Is(returnErr, errAPIPermissionChanged) {
+			_ = body.Close()
+		}
 		if body.reachedEOF.Load() {
 			result.RequestBytes = body.bytesRead.Load()
 		}
 	}()
-	return h.stream(ctx, rc.Context.Writer, request, result, traceCapture, startedAt)
+	return h.stream(ctx, rc, request, result, traceCapture, startedAt)
 }
 
 func (h *HTTPHandler) uploadIdleTimeout() time.Duration {
@@ -190,15 +201,20 @@ type upstreamHTTPResponse struct {
 
 func (h *HTTPHandler) stream(
 	ctx context.Context,
-	client http.ResponseWriter,
+	rc *RequestContext,
 	request *http.Request,
 	result *apiattempt.APIExecutionResult,
 	traceCapture *executionAPITraceCapture,
 	startedAt time.Time,
 ) error {
+	client := rc.Context.Writer
 	responses := make(chan upstreamHTTPResponse, 1)
 	workers := pool.New().WithContext(ctx).WithCancelOnError().WithFirstError()
 	workers.Go(func(workerContext context.Context) error {
+		if err := rc.checkPermissionGeneration(); err != nil {
+			responses <- upstreamHTTPResponse{err: err}
+			return nil
+		}
 		response, err := h.transport.Do(request.WithContext(workerContext), result)
 		responses <- upstreamHTTPResponse{response: response, err: err}
 		return nil

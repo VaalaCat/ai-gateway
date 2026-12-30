@@ -55,6 +55,8 @@ type ModelConfigListFilter struct {
 type UsageLogListFilter struct {
 	listfilter.TimeWindow // embed: Start/End int64 unix sec
 	UserID                *uint
+	FundingSourceID       *uint
+	PlanID                *uint
 	TokenID               *uint
 	ChannelID             *uint
 	ModelName             string

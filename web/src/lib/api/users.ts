@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import type { UseQueryOptions } from "@tanstack/react-query";
 import { api, buildQuery } from "./client";
 import type { User, PaginatedResponse, PaginatedParams } from "@/lib/types";
+import { useAuth } from "@/lib/auth";
 
 export function useUsers(
   params: PaginatedParams & { search?: string; role?: string; group_id?: number } = {},
@@ -61,16 +62,18 @@ export function useUpdateQuota() {
   return useMutation({
     mutationFn: ({ id, delta }: { id: number; delta: number }) =>
       api.put<User>(`/admin/users/${id}/quota`, { delta }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["users"] });
-    },
+    onSuccess: () => Promise.all(["users", "profile", "billing-account", "stats"].map((key) =>
+      queryClient.invalidateQueries({ queryKey: [key] }),
+    )),
   });
 }
 
 export function useProfile() {
+  const {user} = useAuth();
   return useQuery({
-    queryKey: ["profile"],
-    queryFn: () => api.get<User>("/profile"),
+    queryKey: ["profile", user?.user_id],
+    enabled: !!user,
+    queryFn: ({signal}) => api.get<User>("/profile", {signal}),
   });
 }
 

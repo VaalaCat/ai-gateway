@@ -11,6 +11,7 @@ import (
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/auth"
 	"github.com/VaalaCat/ai-gateway/internal/agent/cache"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -31,7 +32,7 @@ func (allowPermissionGate) AllowInvoke(context.Context, uint, uint, uint, uint) 
 
 type allowQuotaGate struct{}
 
-func (allowQuotaGate) Allow(context.Context, uint, protocol.SyncedAPIService) error { return nil }
+func (allowQuotaGate) Allow(context.Context, billing.Request) error { return nil }
 
 type statusProtocolHandler struct{ status int }
 
@@ -62,6 +63,60 @@ type capturingProtocolHandler struct {
 	routeID uint
 	subpath string
 	err     error
+}
+
+type apiGenerationLimiter func(APIRequestFacts) APIPermit
+
+func (limiter apiGenerationLimiter) Acquire(_ context.Context, facts APIRequestFacts) (APIPermit, error) {
+	return limiter(facts), nil
+}
+
+func TestGenericAPIRetriesWithCurrentIdentityAndReleasesPermit(t *testing.T) {
+	for _, changes := range []int{1, 2} {
+		name := "second attempt uses current group"
+		if changes == 2 {
+			name = "second change fails closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := cache.NewStore(nil, config.AgentCacheConfig{})
+			t.Cleanup(store.Close)
+			store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2})
+			store.SetToken(&models.Token{ID: 8, Key: "retry", UserID: 7, Status: 1})
+			service := protocol.SyncedAPIService{ID: 1, Slug: "weather", Status: 1}
+			route := protocol.SyncedAPIRoute{ID: 2, ServiceID: 1, Slug: "current", Status: 1, Protocols: []string{ProtocolHTTP}}
+			require.NoError(t, store.APIIndex.ReplaceComplete(serviceFinderIndex(t, service, route)))
+			provider := &countingProviderProtocolHandler{}
+			permit := &releasingRateFactPermit{}
+			var groups []uint
+			handler := NewHandler(HandlerOptions{
+				AuthStore: store, Finder: NewServiceFinder(store.APIIndex), Permission: allowPermissionGate{}, Quota: allowQuotaGate{},
+				Limiter: apiGenerationLimiter(func(facts APIRequestFacts) APIPermit {
+					groups = append(groups, facts.GroupID)
+					if len(groups) <= changes {
+						// 与 Master 推送同路更新组资料，下一次必须重读用户身份。
+						data, err := json.Marshal(protocol.SyncedUser{ID: 7, GroupID: facts.GroupID + 1})
+						require.NoError(t, err)
+						store.HandleSyncEvent(events.EntityUser, events.ActionUpdate, data)
+					}
+					return permit
+				}),
+				Handlers: map[string]ProtocolHandler{ProtocolHTTP: provider},
+			})
+			request := httptest.NewRequest(http.MethodGet, "/v1/api/weather/current", nil)
+			request.Header.Set(consts.HeaderAuthorization, "Bearer retry")
+			response := httptest.NewRecorder()
+			genericAPIRouter(handler).ServeHTTP(response, request)
+			require.Equal(t, []uint{2, 3}, groups)
+			require.EqualValues(t, 2, permit.releases.Load())
+			if changes == 2 {
+				require.Equal(t, http.StatusServiceUnavailable, response.Code)
+				require.Zero(t, provider.calls)
+			} else {
+				require.Equal(t, http.StatusNoContent, response.Code)
+				require.Equal(t, 1, provider.calls)
+			}
+		})
+	}
 }
 
 func (h *capturingProtocolHandler) Serve(_ context.Context, c *RequestContext) error {
@@ -471,7 +526,7 @@ func TestSourceMergesSourceAndExecutionLimiterFactsIntoOneUsageBuild(t *testing.
 	require.Len(t, usage.execution.Result.RateLimitHits, 2)
 }
 
-func (g *recordingQuotaGate) Allow(_ context.Context, _ uint, _ protocol.SyncedAPIService) error {
+func (g *recordingQuotaGate) Allow(_ context.Context, _ billing.Request) error {
 	g.calls++
 	if g.order != nil {
 		*g.order = append(*g.order, "quota")
@@ -778,6 +833,24 @@ func TestGenericAPIHandlerMapsGateFailuresAndPreservesGateOrder(t *testing.T) {
 	}
 }
 
+func TestPermissionBeforeBudget(t *testing.T) {
+	budget := &quotaBudgetStub{}
+	gate := NewQuotaGate(budget, &quotaSettings{})
+	for _, tc := range []struct {
+		permission            PermissionChecker
+		wantStatus, wantCalls int
+	}{
+		{&recordingPermissionGate{err: ErrAPIForbidden}, http.StatusForbidden, 0},
+		{allowPermissionGate{}, http.StatusNoContent, 1},
+	} {
+		w := httptest.NewRecorder()
+		h := handlerWithGates(t, tc.permission, gate)
+		genericAPIRouter(h).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/api/weather/current", nil))
+		require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+		require.Equal(t, tc.wantCalls, budget.calls)
+	}
+}
+
 // Break caught: an API role compile/full-sync failure leaves the role index
 // dirty. Generic invocation must return the existing explicit 503 mapping
 // before quota, limiter, Agent selection, protocol dispatch, or provider I/O.
@@ -939,7 +1012,7 @@ type panicRequestBody struct{}
 func (panicRequestBody) Read([]byte) (int, error) { panic("request body read before capability gate") }
 func (panicRequestBody) Close() error             { return nil }
 
-func TestGenericAPICapabilityRejectsBeforeFinderBodyAndDispatch(t *testing.T) {
+func TestUnsupportedAPIUsageRejectsBeforeFinderBodyAndDispatch(t *testing.T) {
 	order := []string{}
 	handler := NewHandler(HandlerOptions{
 		MasterUsageSupport: staticGenericAPIUsageSupport(false),

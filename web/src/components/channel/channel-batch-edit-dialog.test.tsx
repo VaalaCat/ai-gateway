@@ -14,6 +14,7 @@ vi.mock("@/lib/api/channels", () => ({
   useBatchEditChannels: () => mutation,
 }));
 vi.mock("next-intl", () => ({
+  useLocale: () => "zh",
   useTranslations: () => (key: string, values?: Record<string, string | number>) => {
     const messages: Record<string, string> = {
       publicDisplayName: "公开名称",
@@ -24,7 +25,8 @@ vi.mock("next-intl", () => ({
       batchEditFieldStatus: "状态",
       modelMapping: "模型映射",
       roleMapping: "角色映射",
-      usageLimit: "用量限制",
+      batchQuotaRules: "替换额度规则",
+      batchCutoff: "请求截止时间",
       resilienceOverride: "弹性策略",
       sectionEndpoints: "端点配置",
       passthroughEnabled: "透传请求",
@@ -414,8 +416,29 @@ describe("ChannelBatchEditDialog", () => {
 
     await user.click(screen.getByLabelText("修改此字段：状态"));
     expect(screen.getByRole("combobox", { name: "状态" })).toBeInTheDocument();
-    for (const label of ["模型映射", "角色映射", "用量限制", "亲和性", "弹性策略", "端点配置"]) {
+    for (const label of ["模型映射", "角色映射", "替换额度规则", "亲和性", "弹性策略", "端点配置"]) {
       expect(screen.getByRole("group", { name: label })).toBeInTheDocument();
+    }
+  });
+
+  it("blocks a partial quota draft and requires confirmation before clearing channel rules", async () => {
+    const user = userEvent.setup();
+    mutation.mutateAsync.mockResolvedValueOnce({ updated_count: 2, updated_ids: [1, 2] });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      render(<ChannelBatchEditDialog ids={[1, 2]} open onOpenChange={vi.fn()} onSucceeded={vi.fn()} />);
+      await user.click(screen.getByLabelText("修改此字段：替换额度规则"));
+      const apply = screen.getByRole("button", { name: "应用到 2 个渠道" });
+      const field = within(screen.getByRole("group", { name: "替换额度规则" }));
+      await user.click(field.getByRole("button", { name: "addRule" }));
+      expect(apply).toBeDisabled();
+      await user.click(field.getByRole("button", { name: "cancel" }));
+      await user.click(apply);
+      expect(mutation.mutateAsync).not.toHaveBeenCalled();
+      await user.click(apply);
+      expect(mutation.mutateAsync).toHaveBeenCalledWith({ ids: [1, 2], fields: { quotas: [] } });
+    } finally {
+      confirm.mockRestore();
     }
   });
 

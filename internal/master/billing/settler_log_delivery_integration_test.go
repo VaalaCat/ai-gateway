@@ -25,6 +25,7 @@ func TestCoreFactSettlerLogOutageKeepsCoreBillingAndRecoversWithoutDoubleCountin
 	core := newSettlerOutageDB(t, true)
 	logs := newSettlerOutageDB(t, false)
 	require.NoError(t, core.Create(&models.User{ID: 1, Username: "queue-user", Email: "queue@example.test", Quota: 10_000}).Error)
+	seedSettlementWallet(t, core, 1, 10_000)
 	require.NoError(t, core.Create(&models.ModelConfig{ModelName: "gpt-test", InputPrice: 1, Status: 1}).Error)
 
 	application := app.NewApplication()
@@ -124,8 +125,7 @@ func assertSettlerOutageCoreTotals(t *testing.T, core *gorm.DB, wantFacts, wantQ
 	var count int64
 	require.NoError(t, core.Model(&models.BillingLog{}).Count(&count).Error)
 	require.Equal(t, wantFacts, count)
-	var user models.User
-	require.NoError(t, core.First(&user, 1).Error)
-	require.Equal(t, wantQuota, user.Quota)
-	require.Equal(t, int64(10_000)-wantQuota, user.UsedQuota)
+	balance := walletForTest(t, core, 1)
+	require.Equal(t, wantQuota, balance.Remaining)
+	require.Equal(t, int64(10_000)-wantQuota, balance.Used)
 }

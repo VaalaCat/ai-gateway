@@ -27,6 +27,16 @@ func (l *TokenAPIRoleSetLoader) Load(ctx context.Context, principalID uint) (*pr
 	return loadAPIRoleSet(ctx, l.Client, consts.RPCSyncFetchTokenAPIRoles, principalID)
 }
 
+// FetchAPIRoleSet 拉取 Master 已计算好的用户或令牌角色。
+func FetchAPIRoleSet(ctx context.Context, client app.WSClient, token bool, id uint) (*protocol.APIRoleSet, error) {
+	// 1. 按主体类型选择角色查询。
+	method := consts.RPCSyncFetchUserAPIRoles
+	if token {
+		method = consts.RPCSyncFetchTokenAPIRoles
+	}
+	return loadAPIRoleSet(ctx, client, method, id)
+}
+
 func loadAPIRoleSet(
 	ctx context.Context,
 	client app.WSClient,

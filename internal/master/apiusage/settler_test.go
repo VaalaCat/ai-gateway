@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
+	corebilling "github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
-	"github.com/VaalaCat/ai-gateway/internal/master/billing"
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master/logqueue"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/apiattempt"
@@ -47,8 +48,11 @@ func newAPIUsageSettlerFixture(t *testing.T) (apiUsageTestApp, *eventbus.MemoryB
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, models.AutoMigrate(db))
-	require.NoError(t, db.AutoMigrate(&models.APIService{}))
+	require.NoError(t, models.MigrateCoreDB(db))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	bus := eventbus.NewMemoryBus()
 	t.Cleanup(func() { _ = bus.Close() })
 	return apiUsageTestApp{db: db}, bus, &recordingAPILogQueue{}
@@ -99,14 +103,13 @@ func TestAPIUsageSettlerFreeServiceWritesLogWithoutQuotaMutation(t *testing.T) {
 	app, bus, logs := newAPIUsageSettlerFixture(t)
 	user := models.User{Username: "free-user", Password: "x", Status: consts.StatusEnabled, Quota: 100}
 	require.NoError(t, app.db.Create(&user).Error)
+	seedAPIWallet(t, app, user.ID, 100)
 	service := models.APIService{Slug: "free-api", Name: "Free API", PricePerCall: 0, Status: consts.StatusEnabled}
 	require.NoError(t, app.db.Create(&service).Error)
 	settler := NewMasterAPIUsageSettler(app, bus, zap.NewNop(), logs)
 	_, err := settler.Settle(t.Context(), protocol.APIUsageEntry{RequestID: "free-request", UserID: user.ID, APIServiceID: service.ID, SourceAgentID: "source", ProviderDispatchKnown: true, ProviderDispatched: true})
 	require.NoError(t, err)
-	var got models.User
-	require.NoError(t, app.db.First(&got, user.ID).Error)
-	require.Equal(t, int64(100), got.Quota)
+	require.Equal(t, dao.WalletBalance{Remaining: 100}, apiWalletForTest(t, app, user.ID))
 	require.Len(t, logs.batches, 1)
 	require.Zero(t, logs.batches[0].APIRequest.TotalCost)
 }
@@ -126,30 +129,29 @@ func TestAPIUsageSettlerMissingServiceLogsZeroPriceSnapshot(t *testing.T) {
 	require.Equal(t, "upstream_timeout", row.ErrorStage)
 }
 
-// Production break caught: a charged API call must publish the new quota to
-// its source Agent and use the same depleted event path that disables tokens.
-func TestAPIUsageSettlerPublishesQuotaSyncedAndDepletedLikeLLM(t *testing.T) {
+// 欠费只记钱包，不停用 Token；累计值发回来源。
+func TestAPIUsageSettlerPublishesCommittedUsageAndKeepsTokenEnabled(t *testing.T) {
 	app, bus, logs := newAPIUsageSettlerFixture(t)
 	user := models.User{Username: "paid-user", Password: "x", Status: consts.StatusEnabled, Quota: 5}
 	require.NoError(t, app.db.Create(&user).Error)
+	seedAPIWallet(t, app, user.ID, 5)
 	token := models.Token{UserID: user.ID, Key: "sk-api-paid", Name: "paid", Status: consts.StatusEnabled}
 	require.NoError(t, app.db.Create(&token).Error)
 	service := models.APIService{Slug: "paid-api", Name: "Paid API", PricePerCall: 10, Status: consts.StatusEnabled}
 	require.NoError(t, app.db.Create(&service).Error)
-	checker := billing.NewQuotaChecker(app, bus, zap.NewNop())
-	checker.Start()
-	syncs := make(chan protocol.UserQuotaSync, 1)
-	_, err := events.SubscribeUserQuotaSync(bus, func(_ context.Context, value protocol.UserQuotaSync) error { syncs <- value; return nil })
+	syncs := make(chan protocol.QuotaUsagesSync, 1)
+	_, err := events.Subscribe(bus, events.QuotaUsagesSyncTopic, func(_ context.Context, value protocol.QuotaUsagesSync) error { syncs <- value; return nil })
 	require.NoError(t, err)
 	settler := NewMasterAPIUsageSettler(app, bus, zap.NewNop(), logs)
 	_, err = settler.Settle(t.Context(), protocol.APIUsageEntry{RequestID: "paid-request", UserID: user.ID, TokenID: token.ID, APIServiceID: service.ID, SourceAgentID: "source-agent", ProviderDispatchKnown: true, ProviderDispatched: true})
 	require.NoError(t, err)
-	require.Equal(t, "source-agent", (<-syncs).AgentID)
-	require.Eventually(t, func() bool { var got models.User; return app.db.First(&got, user.ID).Error == nil && got.Quota == -5 }, time.Second, time.Millisecond)
-	require.Eventually(t, func() bool {
-		var got models.Token
-		return app.db.First(&got, token.ID).Error == nil && got.Status == consts.StatusDisabled
-	}, time.Second, time.Millisecond)
+	update := <-syncs
+	require.Equal(t, "source-agent", update.AgentID)
+	require.Len(t, update.Usages, 1)
+	require.EqualValues(t, 10, update.Usages[0].Used)
+	require.Equal(t, dao.WalletBalance{Remaining: -5, Used: 10}, apiWalletForTest(t, app, user.ID))
+	require.NoError(t, app.db.First(&token, token.ID).Error)
+	require.Equal(t, consts.StatusEnabled, token.Status)
 }
 
 // Production break caught: a Log DB reconnect must replay the typed API batch
@@ -159,6 +161,7 @@ func TestAPILogDeliveryRetriesSplitDBFailureWithoutBlockingSettler(t *testing.T)
 	app, bus, _ := newAPIUsageSettlerFixture(t)
 	user := models.User{Username: "reconnect-user", Password: "x", Status: consts.StatusEnabled, Quota: 100}
 	require.NoError(t, app.db.Create(&user).Error)
+	seedAPIWallet(t, app, user.ID, 100)
 	service := models.APIService{Slug: "reconnect-api", Name: "Reconnect API", PricePerCall: 10, Status: consts.StatusEnabled}
 	require.NoError(t, app.db.Create(&service).Error)
 	logDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -184,16 +187,79 @@ func TestAPILogDeliveryRetriesSplitDBFailureWithoutBlockingSettler(t *testing.T)
 	settler := NewMasterAPIUsageSettler(app, bus, zap.NewNop(), worker)
 	_, err = settler.Settle(t.Context(), protocol.APIUsageEntry{RequestID: "reconnect-request", UserID: user.ID, APIServiceID: service.ID, SourceAgentID: "source", ProviderDispatchKnown: true, ProviderDispatched: true, Trace: &apiattempt.APIExecutionTrace{RequestBody: &apiattempt.APIBodyCapture{Captured: true, Data: "body"}}})
 	require.NoError(t, err)
-	var charged models.User
-	require.NoError(t, app.db.First(&charged, user.ID).Error)
-	require.Equal(t, int64(90), charged.Quota)
+	require.EqualValues(t, 90, apiWalletForTest(t, app, user.ID).Remaining)
 	require.Eventually(t, func() bool {
 		var row models.APIRequestLog
 		return logDB.Where("request_id = ?", "reconnect-request").First(&row).Error == nil
 	}, time.Second, time.Millisecond)
-	require.NoError(t, app.db.First(&charged, user.ID).Error)
-	require.Equal(t, int64(90), charged.Quota)
+	require.EqualValues(t, 90, apiWalletForTest(t, app, user.ID).Remaining)
 	var traces int64
 	require.NoError(t, logDB.Model(&models.APIRequestTrace{}).Where("request_id = ?", "reconnect-request").Count(&traces).Error)
 	require.Equal(t, int64(1), traces)
+}
+
+func TestLogFundingSourceForAPI(t *testing.T) {
+	application, bus, queue := newAPIUsageSettlerFixture(t)
+	core := application.db
+	logs, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "log.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlLogs, err := logs.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlLogs.Close()) })
+	require.NoError(t, models.MigrateLogDB(logs))
+	require.NoError(t, core.Create(&models.User{ID: 1, Username: "funding-api"}).Error)
+	service := models.APIService{Slug: "funding-api", Name: "Funding API", PricePerCall: 100}
+	require.NoError(t, core.Create(&service).Error)
+	require.NoError(t, core.Create(&models.FundingSource{ID: 10, UserID: 1, Name: "钱包", IsWallet: true}).Error)
+	mutation := dao.NewAdminMutation(dao.NewContext(application)).Billing()
+	spec := corebilling.QuotaSpec{Metric: corebilling.MetricBilledCost, Limit: 1000, Period: corebilling.Period{Kind: corebilling.PeriodLifetime}}
+	require.NoError(t, mutation.CreateQuota(&corebilling.Quota{OwnerType: corebilling.OwnerFundingSource, OwnerID: 10, QuotaSpec: spec}))
+	spec.Limit = 100
+	require.NoError(t, mutation.CreateFundingSource(&models.FundingSource{ID: 11, UserID: 1, PlanID: 1, Name: "Pro", Priority: 1}, []corebilling.QuotaSpec{spec}))
+	settler := NewMasterAPIUsageSettler(application, bus, zap.NewNop(), queue)
+	entry := protocol.APIUsageEntry{RequestID: "package", UserID: 1, APIServiceID: service.ID, ProviderDispatchKnown: true, ProviderDispatched: true, Timestamp: time.Now().Unix()}
+	settle := func() {
+		_, err := settler.Settle(t.Context(), entry)
+		require.NoError(t, err)
+	}
+	settle()
+	require.NoError(t, core.Model(&models.FundingSource{}).Where("id = ?", 11).Update("name", "Renamed").Error)
+	settle()
+	require.Len(t, queue.batches, 1)
+	entry.RequestID = "wallet"
+	settle()
+	entry.RequestID, entry.ProviderDispatched = "no-source", false
+	settle()
+	require.Len(t, queue.batches, 3)
+	writer := &logqueue.LogBatchWriter{DBFinder: func() *gorm.DB { return logs }}
+	require.NoError(t, writer.Write(t.Context(), queue.batches))
+	require.NoError(t, writer.Write(t.Context(), queue.batches[:1]))
+	type logSource struct {
+		RequestID         string
+		FundingSourceID   uint
+		FundingSourceName string
+		PlanID            uint
+	}
+	var rows []logSource
+	require.NoError(t, logs.Model(&models.APIRequestLog{}).Select("request_id, funding_source_id, funding_source_name, plan_id").Order("request_id").Find(&rows).Error)
+	require.Equal(t, []logSource{{"no-source", 0, "", 0}, {"package", 11, "Pro", 1}, {"wallet", 10, "钱包", 0}}, rows)
+	require.Equal(t, dao.WalletBalance{Remaining: 900, Used: 100}, apiWalletForTest(t, application, 1))
+	var used int64
+	require.NoError(t, core.Raw("SELECT u.used FROM quota_usages u JOIN quotas q ON q.id = u.quota_id WHERE q.owner_type = 'funding_source' AND q.owner_id = 11").Row().Scan(&used))
+	require.EqualValues(t, 100, used)
+}
+
+func seedAPIWallet(t *testing.T, application apiUsageTestApp, userID uint, limit int64) {
+	t.Helper()
+	_, err := dao.NewAdminMutation(dao.NewContext(application)).Billing().EnsureWallet(userID, limit, 0)
+	require.NoError(t, err)
+}
+
+func apiWalletForTest(t *testing.T, application apiUsageTestApp, userID uint) dao.WalletBalance {
+	t.Helper()
+	balances, err := dao.NewAdminQuery(dao.NewContext(application)).Billing().WalletBalances([]uint{userID})
+	require.NoError(t, err)
+	balance, ok := balances[userID]
+	require.True(t, ok)
+	return balance
 }

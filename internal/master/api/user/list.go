@@ -35,8 +35,18 @@ func (h *Handler) List(c *app.Context, req ListRequest) (api.PaginatedResponse[d
 	if err != nil {
 		return api.PaginatedResponse[dao.UserListRow]{}, api.InternalError("list users failed", err)
 	}
+	ids := make([]uint, len(users))
+	for i := range users {
+		ids[i] = users[i].ID
+	}
+	balances, err := q.Billing().WalletBalances(ids)
+	if err != nil {
+		return api.PaginatedResponse[dao.UserListRow]{}, api.InternalError("list wallets failed", err)
+	}
 	for i := range users {
 		users[i].Password = ""
+		balance := balances[users[i].ID]
+		users[i].Quota, users[i].UsedQuota = balance.Remaining, balance.Used
 	}
 	return api.PaginatedResponse[dao.UserListRow]{Data: users, Total: total, Page: page, PageSize: pageSize}, nil
 }

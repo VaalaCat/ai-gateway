@@ -35,8 +35,9 @@ type CleanupTableBatchRequest struct {
 }
 
 type CleanupTableBatchResponse struct {
-	Deleted int64 `json:"deleted"`
-	HasMore bool  `json:"has_more"`
+	Deleted            int64  `json:"deleted"`
+	HasMore            bool   `json:"has_more"`
+	NextSnapshotMaxKey string `json:"next_snapshot_max_key,omitempty"`
 }
 
 func (h *Handler) CleanupTablePreview(c *app.Context, req CleanupTablePreviewRequest) (CleanupTablePreviewResponse, error) {
@@ -70,7 +71,7 @@ func (h *Handler) CleanupTableBatch(c *app.Context, req CleanupTableBatchRequest
 	if h.StatsCache != nil {
 		h.StatsCache.Clear()
 	}
-	return CleanupTableBatchResponse{Deleted: result.Deleted, HasMore: result.HasMore}, nil
+	return CleanupTableBatchResponse{Deleted: result.Deleted, HasMore: result.HasMore, NextSnapshotMaxKey: result.NextSnapshotMaxKey}, nil
 }
 
 func parseCleanupCutoff(now time.Time, value string) (time.Time, error) {

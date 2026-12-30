@@ -29,6 +29,10 @@ func (h *Handler) List(c *app.Context, req ListRequest) (api.PaginatedResponse[m
 	}
 
 	userIDFilter := middleware.ScopedUserID(scope, reqUserID)
+	var planIDFilter *uint
+	if scope.IsAdmin {
+		planIDFilter = req.PlanID
+	}
 
 	var tokenIDFilter *uint
 	if req.TokenID != "" {
@@ -78,6 +82,8 @@ func (h *Handler) List(c *app.Context, req ListRequest) (api.PaginatedResponse[m
 		dao.UsageLogListFilter{
 			TimeWindow:       tw,
 			UserID:           userIDFilter,
+			FundingSourceID:  req.FundingSourceID,
+			PlanID:           planIDFilter,
 			TokenID:          tokenIDFilter,
 			ChannelID:        channelIDFilter,
 			ModelName:        req.ModelName,

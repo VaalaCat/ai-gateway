@@ -7,7 +7,7 @@ import {
 } from "@/lib/api/channels";
 import type { Channel } from "@/lib/types";
 import type { ChannelFormAdapter } from "../adapter";
-import { mapChannelToForm, sanitizeOtherSettingsForSubmit, parseResilience, serializeChannelLimitForPayload, parseAffinity, parseChannelAuth } from "../utils";
+import { mapChannelToForm, sanitizeOtherSettingsForSubmit, parseResilience, parseAffinity, parseChannelAuth } from "../utils";
 import type { ChannelForm } from "../types";
 
 function buildPayload(
@@ -22,7 +22,6 @@ function buildPayload(
   const hasResilience = Object.keys(resilienceRaw).length > 0;
   const affinityRaw = parseAffinity(form.affinity);
   const hasAffinity = Object.keys(affinityRaw).length > 0;
-  const limit = serializeChannelLimitForPayload(form.limit);
   return {
     name: form.name,
     public_display_name: form.public_display_name,
@@ -59,7 +58,8 @@ function buildPayload(
     free: form.free,
     ...((hasResilience || opts.includeEmptyResilience) && { resilience: resilienceRaw }),
     ...((hasAffinity || opts.includeEmptyAffinity) && { affinity: affinityRaw }),
-    limit,
+    disable_at: form.disable_at,
+    quotas: form.quotas,
   } as Partial<Channel>;
 }
 
@@ -71,11 +71,11 @@ export function buildAdminUpdatePayload(
   form: ChannelForm,
   initial: ChannelForm,
 ): { fields: Record<string, unknown> } {
-  const { name: _name, ...fields } = buildPayload(form, {
+  const { name: _name, quotas, ...fields } = buildPayload(form, {
     includeEmptyResilience: form.resilience !== initial.resilience,
     includeEmptyAffinity: form.affinity !== initial.affinity,
   });
-  return { fields };
+  return { fields: { ...fields, ...(form.quotas !== initial.quotas && { quotas }) } };
 }
 
 export const adminChannelAdapter: ChannelFormAdapter<Channel> = {

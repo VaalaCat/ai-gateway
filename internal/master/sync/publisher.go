@@ -98,13 +98,21 @@ func (p *Publisher) Start() {
 	subscribeTopic(p, events.EntityUserGroupAPIRoleSet, events.ActionDelete, events.UserGroupAPIRolesDeletedTopic)
 	subscribeTopic(p, events.EntityTokenAPIRoleSet, events.ActionInvalidate, events.TokenAPIRolesSyncedTopic)
 
-	// 结算后的余额回送：master 把受影响 user 的最新 Quota 定向推回来源 agent，
-	// 不走 Broadcast(全量广播)，只 NotifyAgent 单点投递。
-	if _, err := events.SubscribeUserQuotaSync(p.bus, func(_ context.Context, m protocol.UserQuotaSync) error {
-		p.hub.NotifyAgent(m.AgentID, consts.RPCSyncUserQuota, m.Users)
+	if _, err := events.Subscribe(p.bus, events.QuotaUsagesSyncTopic, func(_ context.Context, m protocol.QuotaUsagesSync) error {
+		if m.AgentID != "" && len(m.Usages) > 0 {
+			p.hub.NotifyAgent(m.AgentID, consts.RPCSyncQuotaUsages, m.Usages)
+		}
 		return nil
 	}); err != nil {
-		p.logger.Error("subscribe user.quota_synced failed", zap.Error(err))
+		p.logger.Error("subscribe quota usages sync failed", zap.Error(err))
+	}
+	if _, err := events.Subscribe(p.bus, events.BudgetChangedTopic, func(_ context.Context, m protocol.BudgetChanged) error {
+		if len(m.Owners) > 0 {
+			p.hub.Broadcast(consts.RPCSyncBudgetChanged, m)
+		}
+		return nil
+	}); err != nil {
+		p.logger.Error("subscribe budget change failed", zap.Error(err))
 	}
 }
 

@@ -1,3 +1,5 @@
+import type { LogFundingSource, QuotaSpec } from "./types/budget";
+
 export type ChartTopN = 5 | 10 | 20;
 export type TrendStat = "avg" | "p95" | "p5";
 
@@ -109,17 +111,8 @@ export interface Channel {
     breaker_cooldown_ms?: number;
     breaker_enabled?: boolean;
   };
-  limit?: {
-    disable_at?: number;
-    rules?: Array<{
-      metric: "calls" | "cost";
-      window: "lifetime" | "daily" | "weekly" | "monthly" | "rolling_days";
-      days?: number;
-      threshold: number;
-      cost_basis?: "raw" | "billed";
-    }>;
-  };
-  limit_state?: ChannelDisableState;
+  disable_at?: number;
+  quotas?: QuotaSpec[];
   auto_ban_state?: ChannelDisableState;
   created_at: number;
   updated_at: number;
@@ -158,7 +151,8 @@ export interface BatchEditableChannelFields {
   resilience: NonNullable<Channel["resilience"]>;
   price_ratio: number;
   free: boolean;
-  limit: NonNullable<Channel["limit"]>;
+  disable_at: number;
+  quotas: QuotaSpec[];
   affinity: NonNullable<Channel["affinity"]>;
   disable_keepalive: boolean;
 }
@@ -673,7 +667,7 @@ export type AgentDetail = AgentRecord & {
   route_targets: RouteTargetsPage;
 };
 
-export interface UsageLog {
+export interface UsageLog extends LogFundingSource {
   id: number;
   user_id: number;
   token_id: number;
@@ -695,7 +689,6 @@ export interface UsageLog {
   raw_cache_read_cost?: number | null;
   raw_cache_write_cost?: number | null;
   billing_factor?: number | null;
-  free?: boolean;
   price_ratio?: number;
   is_stream: boolean;
   duration: number;
@@ -1153,6 +1146,8 @@ export type CleanupTableName =
   | "usage_user_ttft_histograms"
   | "usage_user_tps_histograms"
   | "billing_logs"
+  | "api_billing_logs"
+  | "quota_usages"
   | "token_daily_billings"
   | "channel_daily_billings";
 
@@ -1176,6 +1171,7 @@ export interface CleanupBatchRequest extends CleanupTableRef {
 export interface CleanupBatchResponse {
   deleted: number;
   has_more: boolean;
+  next_snapshot_max_key?: string;
 }
 
 export interface AgentRoute {

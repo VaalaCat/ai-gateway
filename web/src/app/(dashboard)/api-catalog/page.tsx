@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { useTranslations } from "next-intl";
 import { useSearchParams } from "next/navigation";
 import { BookOpen } from "lucide-react";
+import { useBrowserOrigin } from "./use-browser-origin";
 
 import { useSearchParamPatch } from "@/components/data-table/use-search-param-patch";
 import { PageLayout } from "@/components/layout/page-layout";
@@ -74,8 +75,6 @@ interface ScopedPageMap<K, T> {
   pages: Map<K, ScopedLoadedPage<T>>;
 }
 
-const subscribeBrowserOrigin = () => () => {};
-
 function catalogScopeIdentity(viewerUserID: number, scope: CatalogAccessScope) {
   return `${viewerUserID}:${catalogScopeKey(scope).join(":")}`;
 }
@@ -119,14 +118,6 @@ function useScopeWitness(scopeKey: string) {
     currentScopeKey.current = scopeKey;
   }, [scopeKey]);
   return currentScopeKey;
-}
-
-export function useBrowserOrigin() {
-  return useSyncExternalStore(
-    subscribeBrowserOrigin,
-    () => window.location.origin,
-    () => "",
-  );
 }
 
 function mergeItems<T extends { id: number }>(loaded: T[], current: T[]) {

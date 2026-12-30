@@ -142,18 +142,16 @@ func (s *Syncer) BeginControlSession(client app.WSClient) *ControlSession {
 	var previous *ControlSession
 	s.mu.Lock()
 	previous = s.controlSession
-	// behavior change: readiness becomes dirty before the replacement lease is
-	// externally visible. Lock order is s.mu -> API sync state -> API index.
+	// 暂停旧会话的 API 拉取，保留已发布的数据。
 	if s.apiSync != nil {
-		s.apiSync.markAllDirty()
-	}
-	// behavior change: a new or cleared control lease invalidates every cached
-	// principal RoleSet before the session mutation becomes visible.
-	if s.Store != nil {
-		s.Store.ClearAPIRoleSets()
+		s.apiSync.changeSession()
 	}
 	if client == nil {
 		s.controlSession = nil
+		if s.Store != nil {
+			s.Store.setAPIRoleSession(nil)
+			s.Store.setBudgetSession(nil)
+		}
 		s.mu.Unlock()
 		if previous != nil {
 			previous.cancel(ErrControlSessionChanged)
@@ -172,6 +170,10 @@ func (s *Syncer) BeginControlSession(client app.WSClient) *ControlSession {
 		cancel:     sessionCancel,
 	}
 	s.controlSession = session
+	if s.Store != nil {
+		s.Store.setAPIRoleSession(session)
+		s.Store.setBudgetSession(session)
+	}
 	s.mu.Unlock()
 	if previous != nil {
 		previous.cancel(ErrControlSessionChanged)
@@ -190,13 +192,13 @@ func (s *Syncer) EndControlSession(expected *ControlSession) bool {
 		s.mu.Unlock()
 		return false
 	}
-	// behavior change: fail closed before clearing the current lease.
+	// 暂停旧会话的 API 拉取，保留已发布的数据。
 	if s.apiSync != nil {
-		s.apiSync.markAllDirty()
+		s.apiSync.changeSession()
 	}
-	// behavior change: only the current lease may clear principal RoleSets.
 	if s.Store != nil {
-		s.Store.ClearAPIRoleSets()
+		s.Store.setAPIRoleSession(nil)
+		s.Store.setBudgetSession(nil)
 	}
 	s.controlSession = nil
 	s.mu.Unlock()
@@ -296,11 +298,6 @@ func (s *Syncer) fullSyncForSession(ctx context.Context, expected *ControlSessio
 	if err := s.fullSyncEntityForSession(ctx, expected, "setting"); err != nil {
 		return err
 	}
-	for _, entity := range apiFullCacheEntities {
-		if err := s.fullSyncAPIEntityForSession(ctx, expected, entity); err != nil {
-			return err
-		}
-	}
 	if err := s.fullSyncAgentsForSession(ctx, expected); err != nil {
 		if errors.Is(err, ErrControlSessionChanged) {
 			return err
@@ -345,6 +342,9 @@ func (s *Syncer) fullSyncForSession(ctx context.Context, expected *ControlSessio
 	}); err != nil {
 		return err
 	}
+	if err := s.refreshAPIForSession(ctx, expected); err != nil {
+		return err
+	}
 	if agentRouteErr != nil {
 		return agentRouteErr
 	}
@@ -356,6 +356,20 @@ func (s *Syncer) fullSyncForSession(ctx context.Context, expected *ControlSessio
 		zap.Int64("version", s.Store.Version()),
 	)
 	return nil
+}
+
+// ResetAPIPermissionsForSession 在换登记身份时作废此前保存的 API 权限。
+func (s *Syncer) ResetAPIPermissionsForSession(expected *ControlSession) bool {
+	// 1. 只允许当前会话重置配置和角色。
+	return s.withCurrentControlSession(expected, func() error {
+		if s.apiSync != nil {
+			s.apiSync.markAllDirty()
+			s.Store.ClearAPIRoleSets()
+			s.Store.tokenStore.primary.Clear()
+			s.Store.users.Clear()
+		}
+		return nil
+	}) == nil
 }
 
 func (s *Syncer) fullSyncEntity(ctx context.Context, entity string) error {
@@ -385,6 +399,10 @@ func (s *Syncer) fullSyncEntityForSession(ctx context.Context, expected *Control
 	}
 	page := 1
 	for {
+		var receiveBudget func(protocol.BudgetData)
+		if s.Store.budget != nil && (entity == events.EntityChannel || entity == events.EntityUserGroup) {
+			receiveBudget = s.Store.budgetSideReceiver()
+		}
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		result, err := expected.client.Call(callCtx, consts.RPCSyncFullSync, protocol.FullSyncRequest{
 			Entity:   entity,
@@ -403,6 +421,9 @@ func (s *Syncer) fullSyncEntityForSession(ctx context.Context, expected *Control
 
 		if err := s.commitFullSyncPage(expected, entity, resp); err != nil {
 			return err
+		}
+		if receiveBudget != nil && resp.Budget != nil {
+			receiveBudget(*resp.Budget)
 		}
 
 		if !resp.HasMore {

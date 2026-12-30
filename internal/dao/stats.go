@@ -1759,7 +1759,7 @@ type KpiUsers struct {
 	New    int64 `json:"new"`
 }
 
-// KpiQuota 仅 user 返回; 直接读 users 表的 quota/used_quota。
+// KpiQuota 返回用户钱包的剩余额度和永久累计用量。
 type KpiQuota struct {
 	Quota     int64 `json:"quota"`
 	UsedQuota int64 `json:"used_quota"`
@@ -1816,11 +1816,12 @@ func (q *adminStatsQuery) DashboardKpis(r ObsRange, scope Scope, f ObsFilter) (K
 		return bundle, nil
 	}
 
-	quota, err := kpiQuota(q.ctx.GetCoreDB(), scope.UserID)
+	wallets, err := (&adminBillingQuery{ctx: q.ctx}).WalletBalances([]uint{scope.UserID})
 	if err != nil {
 		return KpiBundle{}, err
 	}
-	bundle.Quota = &quota
+	wallet := wallets[scope.UserID]
+	bundle.Quota = &KpiQuota{Quota: wallet.Remaining, UsedQuota: wallet.Used}
 	return bundle, nil
 }
 
@@ -1994,15 +1995,6 @@ func kpiUsers(coreDB, logDB *gorm.DB, requestLogModel any, r ObsRange, f ObsFilt
 		return KpiUsers{}, WrapLogDatabaseError(err)
 	}
 	return KpiUsers{Value: total, Active: active, New: newCount}, nil
-}
-
-// kpiQuota 读取 user scope 自身 quota / used_quota; 找不到用户时返回错误。
-func kpiQuota(db *gorm.DB, userID uint) (KpiQuota, error) {
-	var user models.User
-	if err := db.First(&user, userID).Error; err != nil {
-		return KpiQuota{}, err
-	}
-	return KpiQuota{Quota: user.Quota, UsedQuota: user.UsedQuota}, nil
 }
 
 // StackedBucket 是 CostTrendStackedByModel 输出的一行 (一个时间槽)。

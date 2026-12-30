@@ -17,8 +17,8 @@ import { CatalogPickerDialog } from "@/components/business/catalog-picker-dialog
 import { FieldTip } from "@/components/business/field-tip";
 import { AgentRouteEditor } from "@/components/agent-route-editor";
 import { ChannelForm } from "../types";
-import { parseSetting, parseLimit, stringifyLimit } from "../utils";
-import { LimitRulesEditor } from "../limit-rules-editor";
+import { parseSetting } from "../utils";
+import { ChannelCutoffEditor, ChannelQuotaRulesEditor } from "../limit-rules-editor";
 
 export interface RoutingSectionProps {
   form: ChannelForm;
@@ -46,10 +46,9 @@ export function RoutingSection({
   channelId,
 }: RoutingSectionProps) {
   const t = useTranslations("channels");
-  const limit = parseLimit(form.limit);
   const modelCount = splitModels(form.models).length;
-  const ruleCount = (limit.rules ?? []).length;
-  const showLimit = !hiddenFields?.has("limit");
+  const budget = useTranslations("budget");
+  const showLimit = !hiddenFields?.has("disable_at");
 
   return (
     <Accordion type="multiple" defaultValue={["status", "models", "weight"]} className="rounded-md border">
@@ -117,12 +116,13 @@ export function RoutingSection({
         <AccordionItem value="limit">
           <AccordionTrigger className="px-3">
             <div className="flex flex-1 items-center justify-between pr-2">
-              <span>{t("usageLimit")}</span>
-              <span className="text-xs font-normal text-muted-foreground">{ruleCount || ""}</span>
+              <span>{budget("channelCutoff")}</span>
+              <span className="text-xs font-normal text-muted-foreground"></span>
             </div>
           </AccordionTrigger>
           <AccordionContent className="space-y-4 px-3 pb-3">
-            <LimitRulesEditor limit={limit} onChange={(next) => setForm({ ...form, limit: stringifyLimit(next) })} />
+            <ChannelCutoffEditor value={form.disable_at} onChange={(disable_at) => setForm({ ...form, disable_at })} />
+            {channelId === undefined && <ChannelQuotaRulesEditor rules={form.quotas} onChange={(quotas) => setForm({ ...form, quotas })}/>}
           </AccordionContent>
         </AccordionItem>
       )}

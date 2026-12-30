@@ -69,13 +69,13 @@ func (h *Handler) Register(c *app.Context, req RegisterRequest) (api.Created[mod
 	err = dao.RunInTx[dao.Context](daoCtx, func(txCtx dao.Context) error {
 		txm := dao.NewAdminMutation(txCtx)
 		if !inviteEnabled {
-			return txm.User().Create(&user)
+			return txm.User().CreateWithWallet(&user)
 		}
 		ic, err := txm.InviteCode().Redeem(req.InviteCode, now)
 		if err != nil {
 			return err
 		}
-		if err := txm.User().Create(&user); err != nil {
+		if err := txm.User().CreateWithWallet(&user); err != nil {
 			return err
 		}
 		return txm.InviteCode().RecordRedemption(&models.InviteRedemption{

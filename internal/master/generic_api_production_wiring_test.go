@@ -19,6 +19,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/agent/genericapi"
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -236,6 +237,8 @@ func newGenericAPIProductionWiringFixture(t *testing.T, testCase genericAPIProdu
 		Quota:    testCase.userQuota,
 	}
 	require.NoError(t, server.DB.Create(&fixture.user).Error)
+	_, err = dao.NewAdminMutation(dao.NewContext(server.App)).Billing().EnsureWallet(fixture.user.ID, testCase.userQuota, 0)
+	require.NoError(t, err)
 	fixture.token = models.Token{
 		UserID:      fixture.user.ID,
 		Key:         genericAPIProductionTokenKey,
@@ -418,8 +421,10 @@ func (f *genericAPIProductionWiringFixture) requireSettled(t *testing.T, request
 		StatusCode         int
 	}
 	require.Eventually(t, func() bool {
-		var user models.User
-		if err := f.server.DB.First(&user, f.user.ID).Error; err != nil || user.Quota != wantQuota {
+		query := dao.NewAdminQuery(dao.NewContext(&agentRouteDBProvider{db: f.server.DB})).Billing()
+		wallets, err := query.WalletBalances([]uint{f.user.ID})
+		wallet, found := wallets[f.user.ID]
+		if err != nil || !found || wallet.Remaining != wantQuota || wallet.Used != wantPrice {
 			return false
 		}
 		var log settledLog
@@ -435,8 +440,8 @@ func (f *genericAPIProductionWiringFixture) requireSettled(t *testing.T, request
 func (f *genericAPIProductionWiringFixture) requireRejected(t *testing.T, requestID string, wantStatus int, wantErrorCode string, wantQuota int64) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		var user models.User
-		if err := f.server.DB.First(&user, f.user.ID).Error; err != nil || user.Quota != wantQuota {
+		wallets, err := dao.NewAdminQuery(dao.NewContext(f.server.App)).Billing().WalletBalances([]uint{f.user.ID})
+		if err != nil || wallets[f.user.ID].Remaining != wantQuota {
 			return false
 		}
 		var log models.APIRequestLog

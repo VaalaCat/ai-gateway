@@ -28,6 +28,8 @@ const tableTranslationKeys: Record<CleanupTableName, string> = {
   usage_user_ttft_histograms: "usageUserTTFTHistograms",
   usage_user_tps_histograms: "usageUserTPSHistograms",
   billing_logs: "billingLogs",
+  api_billing_logs: "apiBillingLogs",
+  quota_usages: "quotaUsages",
   token_daily_billings: "tokenDailyBillings",
   channel_daily_billings: "channelDailyBillings",
 };
@@ -69,7 +71,11 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
   const [cutoffDate, setCutoffDate] = useState("");
   const [billingRiskAccepted, setBillingRiskAccepted] = useState(false);
   const category = rows.find((row) => row.id === selected);
+  const needsBillingConfirmation = selected === "billingFacts" || selected === "apiBillingFacts";
+  const hasProtection = selected === "apiBillingFacts" || selected === "historicalQuotaUsage";
   const busy = runner.run.status === "deleting" || runner.run.status === "previewing";
+  const paused = runner.run.status === "paused";
+  const previousDeleteUnconfirmed = runner.run.previousDeleteUnconfirmed;
   const ready = runner.run.status === "ready"
     && runner.run.categoryID === selected
     && runner.run.cutoffDate === cutoffDate;
@@ -166,7 +172,7 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
         <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{category ? t("dialogTitle", { category: t(`categories.${category.id}`) }) : t("dialogTitleFallback")}</DialogTitle>
-            <DialogDescription>{t("cutoffDescription")}</DialogDescription>
+            <DialogDescription>{t(selected === "historicalQuotaUsage" ? "quotaUsageCutoff" : "cutoffDescription")}</DialogDescription>
           </DialogHeader>
 
           <div className="flex flex-col gap-5">
@@ -179,13 +185,19 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
                 disabledRange={{ after: utcToday }}
                 disabled={busy}
               />
-              <p className="text-xs text-muted-foreground">{t("cutoffUTC")}</p>
+              <p className="text-xs text-muted-foreground">
+                {t(selected === "historicalQuotaUsage" ? "quotaUsageProtection" : selected === "apiBillingFacts" ? "apiBillingProtection" : "cutoffUTC")}
+              </p>
             </div>
 
             <Button
               variant="outline"
               disabled={!selected || !cutoffDate || busy}
-              onClick={() => selected && void runner.preview(selected, cutoffDate)}
+              onClick={() => {
+                if (!selected) return;
+                if (selected === "apiBillingFacts") setBillingRiskAccepted(false);
+                void runner.preview(selected, cutoffDate);
+              }}
             >
               {t("actions.preview")}
             </Button>
@@ -206,6 +218,7 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
                     <div key={`${table.database}:${table.table}`} className="flex items-start justify-between gap-4 text-sm">
                       <div className="min-w-0">
                         <p className="break-words">{t(`tables.${tableTranslationKeys[table.table]}`)}</p>
+                        {hasProtection && <p className="text-xs text-muted-foreground">{t("protectedCounts", { total: table.total, eligible: table.to_delete })}</p>}
                         {table.error && <p className="text-xs text-destructive">{table.error}</p>}
                       </div>
                       <span className="shrink-0 font-mono tabular-nums">{table.deleted.toLocaleString()} / {table.to_delete.toLocaleString()}</span>
@@ -215,11 +228,11 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
               </div>
             )}
 
-            {selected === "billingFacts" && ready && (
+            {needsBillingConfirmation && ready && (
               <Alert variant="destructive">
                 <AlertTitle>{t("billingFactsRiskTitle")}</AlertTitle>
                 <AlertDescription className="flex flex-col gap-3">
-                  <p>{t("billingFactsRisk")}</p>
+                  <p>{t(selected === "apiBillingFacts" ? "apiBillingFactsRisk" : "billingFactsRisk")}</p>
                   <div className="flex items-start gap-2">
                     <Checkbox
                       id="accept-billing-risk"
@@ -233,10 +246,10 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
               </Alert>
             )}
 
-            {runner.run.status === "paused" && (
+            {(paused || previousDeleteUnconfirmed) && (
               <Alert variant="destructive">
-                <AlertTitle>{t("paused")}</AlertTitle>
-                <AlertDescription>{t("pausedDescription")}</AlertDescription>
+                <AlertTitle>{t(paused ? "paused" : "previousDeleteUnconfirmedTitle")}</AlertTitle>
+                <AlertDescription>{t(previousDeleteUnconfirmed ? "previousDeleteUnconfirmed" : "pausedDescription")}</AlertDescription>
               </Alert>
             )}
             {runner.run.status === "completed" && (
@@ -251,15 +264,18 @@ export function DataCleanupStats({ tables, runner: injectedRunner }: DataCleanup
                 <Square data-icon="inline-start" />
                 {t("actions.stop")}
               </Button>
-            ) : runner.run.status === "paused" ? (
-              <Button onClick={() => void runner.retry()}>
+            ) : paused ? (
+              <Button onClick={() => {
+                if (selected === "apiBillingFacts") setBillingRiskAccepted(false);
+                void runner.retry();
+              }}>
                 <RotateCcw data-icon="inline-start" />
                 {t("actions.retry")}
               </Button>
             ) : ready ? (
               <Button
                 variant="destructive"
-                disabled={runner.run.totalToDelete === 0 || (selected === "billingFacts" && !billingRiskAccepted)}
+                disabled={runner.run.totalToDelete === 0 || (needsBillingConfirmation && !billingRiskAccepted)}
                 onClick={() => void runner.start()}
               >
                 <Trash2 data-icon="inline-start" />

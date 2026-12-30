@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/apiattempt"
 )
@@ -14,6 +15,7 @@ type APITraceEntry = apiattempt.APIExecutionTrace
 type APIUsageEntry struct {
 	RequestID string `json:"request_id"`
 	UserID    uint   `json:"user_id"`
+	GroupID   uint   `json:"group_id"`
 	TokenID   uint   `json:"token_id"`
 	TokenName string `json:"token_name"`
 	ClientIP  string `json:"client_ip"`
@@ -57,4 +59,20 @@ type APIUsageEntry struct {
 
 	Trace     *APITraceEntry `json:"trace,omitempty"`
 	Timestamp int64          `json:"timestamp"`
+	StartedAt int64          `json:"started_at"`
+}
+
+// BillingStartedAt 读取入口起点，旧消息使用日志时间。
+func (e APIUsageEntry) BillingStartedAt() int64 {
+	// 1. 优先使用入口记录的 Unix 秒。
+	if e.StartedAt != 0 {
+		return e.StartedAt
+	}
+	return e.Timestamp
+}
+
+// BillingUsage 只将已确认发送的通用 API 请求计入结算。
+func (e APIUsageEntry) BillingUsage() billing.Usage {
+	// 1. 同时检查两个发送标记。
+	return billing.Usage{Dispatched: e.ProviderDispatchKnown && e.ProviderDispatched}
 }

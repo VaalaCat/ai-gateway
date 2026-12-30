@@ -2,6 +2,7 @@ package channel
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
@@ -20,5 +21,9 @@ func (h *Handler) Get(c *app.Context, req api.IDPathRequest) (models.Channel, er
 	if err != nil {
 		return models.Channel{}, api.NotFoundError(consts.ErrNotFound)
 	}
-	return *channel, nil
+	rows := []models.Channel{*channel}
+	if err := loadChannelQuotas(q, rows, time.Now()); err != nil {
+		return models.Channel{}, api.InternalError("load channel quotas failed", err)
+	}
+	return rows[0], nil
 }

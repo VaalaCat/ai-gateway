@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/agentauth"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/attemptproxy"
@@ -112,16 +113,17 @@ type FullSyncRequest struct {
 }
 
 type FullSyncResponse struct {
-	Items            []byte `json:"items"`
-	Total            int64  `json:"total"`
-	Page             int    `json:"page,omitempty"`
-	HasMore          bool   `json:"has_more"`
-	Version          int64  `json:"version"`
-	Keyset           bool   `json:"keyset,omitempty"`
-	LastID           uint   `json:"last_id,omitempty"`
-	SnapshotMaxID    uint   `json:"snapshot_max_id,omitempty"`
-	BaseVersion      int64  `json:"base_version,omitempty"`
-	SnapshotContract string `json:"snapshot_contract,omitempty"`
+	Budget           *BudgetData `json:"budget,omitempty"`
+	Items            []byte      `json:"items"`
+	Total            int64       `json:"total"`
+	Page             int         `json:"page,omitempty"`
+	HasMore          bool        `json:"has_more"`
+	Version          int64       `json:"version"`
+	Keyset           bool        `json:"keyset,omitempty"`
+	LastID           uint        `json:"last_id,omitempty"`
+	SnapshotMaxID    uint        `json:"snapshot_max_id,omitempty"`
+	BaseVersion      int64       `json:"base_version,omitempty"`
+	SnapshotContract string      `json:"snapshot_contract,omitempty"`
 }
 
 type GetVersionResponse struct {
@@ -183,23 +185,27 @@ func (usage ReportedUsage) Timestamp() int64 {
 func (usage ReportedUsage) IsAPI() bool { return usage.API != nil && usage.LLM == nil }
 
 type UsageLogEntry struct {
-	RequestID          string  `json:"request_id"`
-	UserID             uint    `json:"user_id"`
-	TokenID            uint    `json:"token_id"`
-	ChannelID          uint    `json:"channel_id"`
-	PrivateChannelID   uint    `json:"private_channel_id"`
-	OwnerType          string  `json:"owner_type"`
-	ModelName          string  `json:"model_name"`
-	PromptTokens       int     `json:"prompt_tokens"`
-	CompletionTokens   int     `json:"completion_tokens"`
-	IsStream           bool    `json:"is_stream"`
-	Duration           int     `json:"duration"`
-	ClientIP           string  `json:"client_ip"`
-	Timestamp          int64   `json:"timestamp"`
-	ExecutionAgentID   *string `json:"execution_agent_id,omitempty"`
-	RouteSourceAgentID string  `json:"route_source_agent_id,omitempty"`
-	AgentRouteID       uint    `json:"agent_route_id,omitempty"`
-	AgentRoutePath     string  `json:"agent_route_path,omitempty"`
+	RequestID             string  `json:"request_id"`
+	UserID                uint    `json:"user_id"`
+	GroupID               uint    `json:"group_id"`
+	TokenID               uint    `json:"token_id"`
+	ChannelID             uint    `json:"channel_id"`
+	PrivateChannelID      uint    `json:"private_channel_id"`
+	OwnerType             string  `json:"owner_type"`
+	ModelName             string  `json:"model_name"`
+	PromptTokens          int     `json:"prompt_tokens"`
+	CompletionTokens      int     `json:"completion_tokens"`
+	IsStream              bool    `json:"is_stream"`
+	Duration              int     `json:"duration"`
+	ClientIP              string  `json:"client_ip"`
+	Timestamp             int64   `json:"timestamp"`
+	StartedAt             int64   `json:"started_at"`
+	ProviderDispatchKnown bool    `json:"provider_dispatch_known"`
+	ProviderDispatched    bool    `json:"provider_dispatched"`
+	ExecutionAgentID      *string `json:"execution_agent_id,omitempty"`
+	RouteSourceAgentID    string  `json:"route_source_agent_id,omitempty"`
+	AgentRouteID          uint    `json:"agent_route_id,omitempty"`
+	AgentRoutePath        string  `json:"agent_route_path,omitempty"`
 
 	// Enhanced logging fields
 	TokenName        string `json:"token_name"`
@@ -253,6 +259,32 @@ type UsageLogEntry struct {
 
 	// AutoDisableTriggers is internal Agent-to-Master transport state.
 	AutoDisableTriggers []attemptproxy.ChannelAutoDisableTrigger `json:"auto_disable_triggers,omitempty"`
+}
+
+// BillingStartedAt 读取入口起点，旧消息使用日志时间。
+func (e UsageLogEntry) BillingStartedAt() int64 {
+	// 1. 优先使用入口记录的 Unix 秒。
+	if e.StartedAt != 0 {
+		return e.StartedAt
+	}
+	return e.Timestamp
+}
+
+// BillingUsage 将上报用量转为结算输入。
+func (e UsageLogEntry) BillingUsage() billing.Usage {
+	// 1. 新消息按发送标记结算。旧消息只有实际用量才能恢复计价，不补记调用次数。
+	u := billing.Usage{
+		Dispatched:       e.ProviderDispatched,
+		PromptTokens:     int64(e.PromptTokens),
+		CompletionTokens: int64(e.CompletionTokens),
+		CacheReadTokens:  int64(e.CacheReadTokens),
+		CacheWriteTokens: int64(e.CacheWriteTokens),
+	}
+	if !e.ProviderDispatchKnown {
+		u.Dispatched = u.PromptTokens > 0 || u.CompletionTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0
+		u.SkipCallCount = u.Dispatched
+	}
+	return u
 }
 
 type HeartbeatParams struct {

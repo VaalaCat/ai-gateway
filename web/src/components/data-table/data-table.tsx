@@ -69,6 +69,7 @@ interface DataTableProps<TData, TValue> {
   pageSize?: number;
   pageCount?: number;
   paginationDisabled?: boolean;
+  paginateLocally?: boolean;
   onPaginationChange?: (page: number, pageSize: number) => void;
   toolbar?: DataTableToolbar<TData>;
   defaultColumnVisibility?: VisibilityState;
@@ -111,6 +112,7 @@ export function DataTable<TData, TValue>({
   pageSize = 10,
   pageCount = 1,
   paginationDisabled = false,
+  paginateLocally = false,
   onPaginationChange,
   toolbar,
   defaultColumnVisibility,
@@ -201,7 +203,10 @@ export function DataTable<TData, TValue>({
     data,
     columns,
     state: { sorting, columnVisibility, expanded, ...(onRowSelectionChange ? { rowSelection: rowSelection ?? {} } : {}) },
-    onSortingChange: setSorting,
+    onSortingChange: (updater) => {
+      setSorting(updater);
+      if (paginateLocally && page !== 1) onPaginationChange?.(1, pageSize);
+    },
     onColumnVisibilityChange: handleColumnVisibilityChange,
     onExpandedChange: handleExpandedChange,
     enableRowSelection: !!onRowSelectionChange,
@@ -217,6 +222,8 @@ export function DataTable<TData, TValue>({
     ...(getRowId ? { getRowId } : {}),
   });
   const usesTableToolbar = typeof toolbar === "function";
+  const allRows = table.getRowModel().rows;
+  const visibleRows = paginateLocally ? allRows.slice((page - 1) * pageSize, page * pageSize) : allRows;
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -279,8 +286,8 @@ export function DataTable<TData, TValue>({
                     ))}
                   </TableRow>
                 ))
-              ) : table.getRowModel().rows.length > 0 ? (
-                table.getRowModel().rows.map((row) => {
+              ) : visibleRows.length > 0 ? (
+                visibleRows.map((row) => {
                   const isExpanded = row.getIsExpanded();
                   const toggleExpandedRow = () => row.toggleExpanded();
                   return (

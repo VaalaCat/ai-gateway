@@ -13,6 +13,7 @@ import { apiRouteAdapter } from "./adapters/api-route";
 import { apiUpstreamAdapter } from "./adapters/api-upstream";
 import { apiRoleAdapter } from "./adapters/api-role";
 import { apiAccessTokenAdapter } from "./adapters/api-access-token";
+import { fundingSourceAdapter, billingPlanAdapter } from "./adapters/billing";
 
 export const ENTITY_ADAPTERS = {
   token: tokenAdapter,
@@ -30,6 +31,8 @@ export const ENTITY_ADAPTERS = {
   "api-upstream": apiUpstreamAdapter,
   "api-role": apiRoleAdapter,
   "api-access-token": apiAccessTokenAdapter,
+  "funding-source": fundingSourceAdapter,
+  "billing-plan": billingPlanAdapter,
 } as const;
 
 export type EntityName = keyof typeof ENTITY_ADAPTERS;

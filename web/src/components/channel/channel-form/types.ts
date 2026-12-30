@@ -1,3 +1,4 @@
+import type { QuotaSpec } from "@/lib/types/budget";
 import type {
   ChannelOtherSettings,
   ChannelSettings,
@@ -40,7 +41,8 @@ export interface ChannelForm {
   free: boolean;
   /** JSON-serialised ChannelResilience override; "" = all fields use global default. */
   resilience: string;
-  limit: string;
+  disable_at: number;
+  quotas: QuotaSpec[];
   /** JSON-serialised ChannelAffinity override; "" = inherit global affinity settings. */
   affinity: string;
 }
@@ -80,7 +82,8 @@ export const emptyForm: ChannelForm = {
   price_ratio: "1",
   free: false,
   resilience: "",
-  limit: "",
+  disable_at: 0,
+  quotas: [],
   affinity: "",
 };
 

@@ -13,74 +13,22 @@ import (
 	"gorm.io/datatypes"
 )
 
-func TestChannelPatchLimitFields(t *testing.T) {
-	t.Run("success: valid limit is converted to a typed assignment", func(t *testing.T) {
-		patch, err := ParseChannelPatch(map[string]any{
-			"limit": map[string]any{
-				"rules": []any{map[string]any{
-					"metric": "cost", "window": "monthly", "threshold": float64(1000),
-				}},
-			},
-		})
-		require.NoError(t, err)
-		limit, ok := patch.Assignments()["limit"].(datatypes.JSONType[models.ChannelLimit])
-		require.True(t, ok)
-		require.Len(t, limit.Data().Rules, 1)
-		require.Equal(t, "cost", limit.Data().Rules[0].Metric)
-	})
-
-	t.Run("failure: invalid limit is rejected", func(t *testing.T) {
-		_, err := ParseChannelPatch(map[string]any{
-			"limit": map[string]any{
-				"rules": []any{map[string]any{
-					"metric": "tokens", "window": "monthly", "threshold": float64(1),
-				}},
-			},
-		})
-		require.Error(t, err)
-	})
-
-	t.Run("failure: client limit state is explicitly rejected", func(t *testing.T) {
-		_, err := ParseChannelPatch(map[string]any{
-			"limit_state": map[string]any{"tripped": true},
-		})
-		require.ErrorContains(t, err, "read-only")
-		require.ErrorContains(t, err, "limit_state")
-	})
-
-	t.Run("boundary: status assignment clears the system-owned limit state", func(t *testing.T) {
-		patch, err := ParseChannelPatch(map[string]any{"status": float64(1)})
-		require.NoError(t, err)
-		state, ok := patch.Assignments()["limit_state"].(datatypes.JSONType[models.ChannelDisableState])
-		require.True(t, ok)
-		require.Equal(t, models.ChannelDisableState{}, state.Data())
-
-		candidate := validChannelPatchCandidate()
-		candidate.LimitState = datatypes.NewJSONType(models.ChannelDisableState{Tripped: true, Reason: "old"})
-		require.NoError(t, patch.Apply(&candidate))
-		require.Equal(t, models.ChannelDisableState{}, candidate.LimitState.Data())
-	})
-
-	t.Run("security: status cannot override a spoofed client limit state", func(t *testing.T) {
-		_, err := ParseChannelPatch(map[string]any{
-			"status":      float64(1),
-			"limit_state": map[string]any{"tripped": true, "reason": "spoofed"},
-		})
-		require.ErrorContains(t, err, "read-only")
-	})
-
-	t.Run("boundary: unrelated patch does not inject limit state", func(t *testing.T) {
-		patch, err := ParseChannelPatch(map[string]any{"tag": "x"})
-		require.NoError(t, err)
-		require.NotContains(t, patch.Assignments(), "limit_state")
-	})
+func TestChannelPatchAcceptsQuotaRulesAndCutoff(t *testing.T) {
+	patch, err := ParseChannelPatch(map[string]any{"disable_at": float64(1893456000), "quotas": []any{map[string]any{"metric": "calls", "limit": float64(20), "period": map[string]any{"kind": "daily"}}}})
+	require.NoError(t, err)
+	require.NotContains(t, patch.Assignments(), "quotas", "规则不是渠道表字段")
+	channel := validChannelPatchCandidate()
+	require.NoError(t, patch.Apply(&channel))
+	require.EqualValues(t, 1893456000, channel.DisableAt)
+	require.Len(t, channel.Quotas, 1)
+	require.EqualValues(t, 20, channel.Quotas[0].Limit)
 }
 
 func TestChannelPatchAutoBanLifecycle(t *testing.T) {
 	tripped := models.ChannelDisableState{Tripped: true, Reason: "consecutive_errors", TrippedAt: 123}
 	limitTripped := models.ChannelDisableState{Tripped: true, Reason: "cost/daily", AutoRecover: true, TrippedAt: 456}
 
-	t.Run("status clears both runtime states and increments revision", func(t *testing.T) {
+	t.Run("status clears auto-ban state and increments revision", func(t *testing.T) {
 		patch, err := ParseChannelPatch(map[string]any{"status": float64(0)})
 		require.NoError(t, err)
 		require.Contains(t, patch.Assignments(), "auto_ban_state")
@@ -92,7 +40,7 @@ func TestChannelPatchAutoBanLifecycle(t *testing.T) {
 		candidate.LimitState = datatypes.NewJSONType(limitTripped)
 		require.NoError(t, patch.Apply(&candidate))
 		require.Equal(t, models.ChannelDisableState{}, candidate.AutoBanState.Data())
-		require.Equal(t, models.ChannelDisableState{}, candidate.LimitState.Data())
+		require.Equal(t, limitTripped, candidate.LimitState.Data())
 		require.Equal(t, uint64(10), candidate.AutoBanRevision)
 	})
 
@@ -192,7 +140,7 @@ func TestChannelPatchCombinedLifecycleBumpsRevisionOnce(t *testing.T) {
 	require.NoError(t, patch.Apply(&candidate))
 	require.Equal(t, uint64(8), candidate.AutoBanRevision)
 	require.Equal(t, models.ChannelDisableState{}, candidate.AutoBanState.Data())
-	require.Equal(t, models.ChannelDisableState{}, candidate.LimitState.Data())
+	require.Equal(t, limitTripped, candidate.LimitState.Data())
 
 	db := setupTestDB(t)
 	ctx := newTestContext(t, db, "")

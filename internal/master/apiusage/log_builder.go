@@ -27,6 +27,7 @@ func BuildLogBatch(entry protocol.APIUsageEntry, settlement APISettlement, servi
 		ProviderDispatchKnown: entry.ProviderDispatchKnown, ProviderDispatched: entry.ProviderDispatched, QuotaGateDecision: entry.QuotaGateDecision,
 		ErrorStage: entry.ErrorStage, ErrorCode: entry.ErrorCode, ErrorMessage: entry.ErrorMessage, RateLimitDecision: entry.RateLimitDecision, RateLimitWaitMs: entry.RateLimitWaitMs,
 		RateLimitReason: entry.RateLimitReason, RateLimitHits: datatypes.NewJSONSlice(entry.RateLimitHits), UnitPrice: settlement.Quota, TotalCost: settlement.Quota, CreatedAt: entry.Timestamp,
+		FundingSourceID: settlement.FundingSourceID, FundingSourceName: settlement.FundingSourceName, PlanID: settlement.PlanID,
 	}
 	if entry.WebSocketCloseCode != 0 {
 		value := entry.WebSocketCloseCode

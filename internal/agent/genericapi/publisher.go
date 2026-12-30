@@ -48,12 +48,16 @@ type Publication struct {
 }
 
 func (p *Publisher) Begin(requestID, protocol string) *Publication {
+	return p.beginAt(requestID, protocol, time.Now())
+}
+
+func (p *Publisher) beginAt(requestID, protocol string, startedAt time.Time) *Publication {
 	var metrics *APIMetrics
 	if p != nil {
 		metrics = p.metrics
 	}
 	return &Publication{
-		publisher: p, requestID: requestID, startedAt: time.Now(),
+		publisher: p, requestID: requestID, startedAt: startedAt,
 		finishMetrics: metrics.beginRequest(protocol),
 	}
 }
@@ -115,7 +119,8 @@ func (p *Publication) publishUsage(c *gin.Context, request *RequestContext, exec
 		statusCode = request.ClientStatusCode
 	}
 	entry := p.publisher.usage.Build(APIExecution{
-		Request: request, Result: executionResult(request), Err: executionErr,
+		StartedAt: p.startedAt,
+		Request:   request, Result: executionResult(request), Err: executionErr,
 		StatusCode: statusCode, DurationMs: int(time.Since(p.startedAt) / time.Millisecond),
 		SourceAgentID: p.publisher.sourceAgentID, QuotaGateDecision: quotaGateDecision(request),
 	})

@@ -319,6 +319,7 @@ type AttemptResult struct {
 
 // ExecutionResult 是 Executor 阶段产出：被采用的 attempt + 最终 result + 终态 error。
 type ExecutionResult struct {
+	LastDispatched     *DispatchedAttempt // 最后一次实际发送的计费资料
 	Used               Attempt
 	Outcome            AttemptResult
 	Err                error
@@ -329,6 +330,15 @@ type ExecutionResult struct {
 	AgentRouteKind     string                 // none / hard / token / channel
 	AgentRoutePath     app.RoutePath          // 最终采用 attempt 的 local / direct / relay
 	History            []models.AttemptRecord // fallback 链路:每候选一条,Executor 累加
+}
+
+// DispatchedAttempt 保存同一次实际发送的候选、结果和执行路径。
+type DispatchedAttempt struct {
+	Attempt          Attempt
+	Result           AttemptResult
+	ExecutionAgentID string
+	AgentRouteID     uint
+	AgentRoutePath   app.RoutePath
 }
 
 // Dispatcher 是 Executor 调用的 attempt 派发器抽象。

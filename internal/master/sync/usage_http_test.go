@@ -128,6 +128,7 @@ func newUsageTestFixture(t *testing.T) (*Hub, *gin.Engine, *models.Agent) {
 	if err := models.AutoMigrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	require.NoError(t, db.AutoMigrate(&models.BillingLog{}, &models.Quota{}, &models.FundingSource{}, &models.QuotaUsage{}))
 
 	agent := &models.Agent{AgentID: "agent-t", Secret: "sec-t", Name: "agent-t", Status: consts.StatusEnabled}
 	if err := db.Create(agent).Error; err != nil {

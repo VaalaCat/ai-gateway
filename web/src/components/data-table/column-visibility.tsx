@@ -61,7 +61,7 @@ export function ColumnVisibility<TData>({ table, mobileTouchSize }: ColumnVisibi
                   checked={column.getIsVisible()}
                   onCheckedChange={(v) => column.toggleVisibility(!!v)}
                 />
-                <span>{typeof column.columnDef.header === "string" ? column.columnDef.header : column.id}</span>
+                <span>{(column.columnDef.meta as { visibilityLabel?: string } | undefined)?.visibilityLabel ?? (typeof column.columnDef.header === "string" ? column.columnDef.header : column.id)}</span>
               </label>
             ))}
           </div>

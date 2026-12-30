@@ -10,7 +10,10 @@ import { DataTableColumnHeader } from "@/components/data-table/column-header";
 import { FilterableToolbar } from "@/components/data-table/filterable-toolbar";
 import { useFilterState } from "@/components/data-table/use-filter-state";
 import { usePaginationState } from "@/components/data-table/use-pagination-state";
-import type { FilterSpec } from "@/components/data-table/filter-spec";
+import type { FilterSpec, FilterValues } from "@/components/data-table/filter-spec";
+import { FundingSourceLogValue, fundingSourceLogFilters } from "@/components/billing/funding-source-logs";
+import { parsePositiveDecimal } from "@/lib/utils/decimal";
+import { useSearchParamPatch } from "@/components/data-table/use-search-param-patch";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -86,9 +89,10 @@ const defaultColumnVisibility = {
 
 export default function LogsPage() {
   const t = useTranslations("logs");
+  const { user, isAdmin } = useAuth();
   return (
     <Suspense fallback={<PageLayoutSkeleton title={t("title")} description={t("description")} />}>
-      <LogsPageContent />
+      <LogsPageContent key={`${user?.user_id}:${isAdmin}`} />
     </Suspense>
   );
 }
@@ -96,7 +100,9 @@ export default function LogsPage() {
 function LogsPageContent() {
   const t = useTranslations("logs");
   const tc = useTranslations("common");
+  const tb = useTranslations("budget");
   const { isAdmin } = useAuth();
+  const patchSearchParams = useSearchParamPatch();
 
   const { data: channelsData } = useChannels({ page_size: 100 }, { enabled: isAdmin });
   const channelMap = useMemo(() => {
@@ -116,6 +122,7 @@ function LogsPageContent() {
 
   const filterSpec = useMemo(() => ({
     user_id: { kind: "picker", entity: "user", advanced: true, visible: (ctx: { isAdmin: boolean }) => ctx.isAdmin },
+    ...fundingSourceLogFilters(isAdmin, { source: tb("fundingSource"), plan: tb("fundingPlan"), selectUser: tb("fundingSourceSelectUser") }),
     token_id: { kind: "picker", entity: "token", advanced: true },
     channel_id: { kind: "picker", entity: "channel", advanced: true, visible: (ctx: { isAdmin: boolean }) => ctx.isAdmin },
     private_channel_id: {
@@ -134,13 +141,22 @@ function LogsPageContent() {
       ],
       placeholder: t("status"),
     },
-  } satisfies FilterSpec), [t]);
+  } satisfies FilterSpec), [isAdmin, t, tb]);
 
   const urlFilterSpec = useMemo(() => ({
     time: { kind: "time", defaultDays: 7, maxHourDays: 7 },
     ...filterSpec,
   } satisfies FilterSpec), [filterSpec]);
-  const [filterValues, setFilterValues] = useFilterState(urlFilterSpec);
+  const [filterValues, setFilterValues] = useFilterState(urlFilterSpec, { patchSearchParams });
+  const selectedUserID = isAdmin ? parsePositiveDecimal(filterValues.user_id) : undefined;
+  const fundingSourceID = parsePositiveDecimal(filterValues.funding_source_id);
+  const planID = isAdmin ? parsePositiveDecimal(filterValues.plan_id) : undefined;
+  const selectSource = useCallback((id: number, ownerID: number) => {
+    setFilterValues({ funding_source_id: id, ...(isAdmin && !selectedUserID && ownerID ? { user_id: ownerID } : {}) });
+  }, [isAdmin, selectedUserID, setFilterValues]);
+  function updateFilters(next: Partial<FilterValues>) {
+    setFilterValues("user_id" in next ? { ...next, funding_source_id: undefined } : next);
+  }
   const selectedRange = useMemo(() => {
     const startDate = isFiniteUnixSeconds(filterValues.start)
       ? tsToDateStr(filterValues.start)
@@ -158,7 +174,7 @@ function LogsPageContent() {
     };
   }, [filterValues.start, filterValues.end]);
 
-  const [page, pageSize, setPagination] = usePaginationState(PAGE_SIZES.LOGS);
+  const [page, pageSize, setPagination] = usePaginationState(PAGE_SIZES.LOGS, { patchSearchParams });
   const [rawLog, setRawLog] = useState<UsageLog | null>(null);
 
   // 自动刷新间隔(ms);null=关。用户级持久化,多账号不串扰。
@@ -181,7 +197,9 @@ function LogsPageContent() {
       page,
       page_size: pageSize,
       ...(selectedRange ?? {}),
-      ...(filterValues.user_id ? { user_id: Number(filterValues.user_id) } : {}),
+      ...(selectedUserID ? { user_id: selectedUserID } : {}),
+      ...(fundingSourceID ? { funding_source_id: fundingSourceID } : {}),
+      ...(planID ? { plan_id: planID } : {}),
       ...(filterValues.token_id ? { token_id: Number(filterValues.token_id) } : {}),
       ...(filterValues.channel_id ? { channel_id: Number(filterValues.channel_id) } : {}),
       ...(filterValues.private_channel_id ? { private_channel_id: Number(filterValues.private_channel_id) } : {}),
@@ -190,6 +208,7 @@ function LogsPageContent() {
       ...(filterValues.status ? { status: String(filterValues.status) } : {}),
     },
     { refetchInterval: autoRefreshMs ?? false },
+    isAdmin ? "admin" : "portal",
   );
 
   const logs = data?.data ?? [];
@@ -440,6 +459,11 @@ function LogsPageContent() {
         ),
       },
       {
+        id: "funding_source_id",
+        header: tb("fundingSource"),
+        cell: ({ row }) => <FundingSourceLogValue source={row.original} onSelect={(id) => selectSource(id, row.original.user_id)} />,
+      },
+      {
         accessorKey: "duration",
         header: ({ column }) => (
           <DataTableColumnHeader column={column} title={t("duration")} />
@@ -516,7 +540,7 @@ function LogsPageContent() {
     );
 
     return cols;
-  }, [isAdmin, renderAffinityBadge, t, tc]);
+  }, [isAdmin, renderAffinityBadge, selectSource, t, tb, tc]);
 
   const renderExpandedRow = (row: Row<UsageLog>) => {
     const log = row.original;
@@ -546,6 +570,10 @@ function LogsPageContent() {
     return (
       <div className="space-y-3 text-body">
         <div className="grid grid-cols-2 gap-x-8 gap-y-2 md:grid-cols-3">
+          <div className="flex min-w-0 gap-1">
+            <span className="shrink-0 text-muted-foreground">{tb("fundingSource")}:</span>
+            <FundingSourceLogValue source={log} onSelect={(id) => selectSource(id, log.user_id)} />
+          </div>
           {details.map(([label, value]) => (
             <div key={String(label)} className="flex min-w-0">
               <span className="shrink-0 text-muted-foreground">{String(label)}: </span>
@@ -702,7 +730,7 @@ function LogsPageContent() {
           <FilterableToolbar
             spec={filterSpec}
             value={filterValues}
-            onChange={setFilterValues}
+            onChange={updateFilters}
             context={{ hasOwnBYOK }}
             secondaryContent={
               <TooltipProvider>

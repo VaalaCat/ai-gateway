@@ -36,7 +36,8 @@ vi.mock("./_components/form-entry", async (importOriginal) => ({
 }));
 
 import { ApiError } from "@/lib/api/client";
-import OpenAPIEditorPage, { OpenAPIEditorWorkspace } from "./openapi/page";
+import OpenAPIEditorPage from "./openapi/page";
+import { OpenAPIEditorWorkspace } from "./openapi/workspace";
 
 beforeAll(() => {
   Element.prototype.hasPointerCapture ??= () => false;

@@ -32,7 +32,7 @@ func TestFillExecution_AdminSource(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if e.ChannelID != 17 {
 		t.Errorf("admin: ChannelID = %d, want 17", e.ChannelID)
@@ -58,7 +58,7 @@ func TestFillExecution_PrivateSource(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if e.PrivateChannelID != 99 {
 		t.Errorf("private: PrivateChannelID = %d, want 99", e.PrivateChannelID)
@@ -84,7 +84,7 @@ func TestFillExecution_FallbackAdminWhenSourceEmpty(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if e.ChannelID != 5 {
 		t.Errorf("fallback: ChannelID = %d, want 5", e.ChannelID)
@@ -113,7 +113,7 @@ func TestFillExecution_AdminSource_SnapshotsPriceRatio(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if e.PriceRatio != 0.5 {
 		t.Errorf("admin: PriceRatio = %v, want 0.5", e.PriceRatio)
@@ -132,7 +132,7 @@ func TestFillExecution_PrivateSource_NoPriceRatio(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if e.PriceRatio != 0 {
 		t.Errorf("private: PriceRatio = %v, want 0 (unset)", e.PriceRatio)
@@ -154,7 +154,7 @@ func TestFillExecution_AdminSource_SnapshotsFree(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if !e.Free {
 		t.Errorf("admin free channel: e.Free = false, want true")
@@ -173,7 +173,7 @@ func TestFillExecution_PrivateSource_FreeStaysFalse(t *testing.T) {
 	rctx := newByokRctx(attempt)
 
 	var e protocol.UsageLogEntry
-	projectExecution(&e, rctx)
+	projectExecution(&e, rctx, true)
 
 	if e.Free {
 		t.Errorf("private row: e.Free = true, want false (not snapshotted)")

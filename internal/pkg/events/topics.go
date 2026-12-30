@@ -67,9 +67,6 @@ const (
 	topicUsageReported  = "usage.reported"
 	topicUsageCompleted = "usage.completed"
 
-	topicUserQuotaDepleted = "user.quota_depleted"
-	topicUserQuotaSync     = "user.quota_synced"
-
 	topicAgentRouteCreate = "agent_route.create"
 	topicAgentRouteUpdate = "agent_route.update"
 	topicAgentRouteDelete = "agent_route.delete"
@@ -185,8 +182,8 @@ var (
 	UsageReportedTopic  = newTopic[protocol.UsageReport](topicUsageReported)
 	UsageCompletedTopic = newTopic[protocol.UsageLogEntry](topicUsageCompleted)
 
-	UserQuotaDepletedTopic = newTopic[models.User](topicUserQuotaDepleted)
-	UserQuotaSyncTopic     = newTopic[protocol.UserQuotaSync](topicUserQuotaSync)
+	QuotaUsagesSyncTopic = newTopic[protocol.QuotaUsagesSync]("billing.quota_usages_synced")
+	BudgetChangedTopic   = newTopic[protocol.BudgetChanged]("billing.budget_changed")
 
 	SettingUpdateTopic = newTopic[models.Setting](topicSettingUpdate)
 

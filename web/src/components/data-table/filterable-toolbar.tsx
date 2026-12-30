@@ -202,6 +202,7 @@ function FilterControl({ fieldKey, def, value, onChange, fullWidth, mobileTouchS
           onChange={(v) => onChange({ [fieldKey]: v })}
           placeholder={def.placeholder ?? tc("all")}
           apiServiceId={pickerQuery?.apiServiceId}
+          ownerUserId={pickerQuery?.ownerUserId}
           disabled={pickerQuery?.disabled}
           className={cn(
             "w-full [&_button[role=combobox]]:h-9 sm:[&_button[role=combobox]]:h-8",

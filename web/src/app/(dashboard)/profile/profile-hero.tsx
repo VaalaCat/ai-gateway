@@ -1,6 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
+import Link from "next/link";
 import { Pencil, Link as LinkIcon } from "lucide-react";
 
 import { Card, CardContent } from "@/components/ui/card";
@@ -75,8 +76,9 @@ export function ProfileHero({ profile, activeTokenCount, onEditClick }: ProfileH
 
         <div className="grid grid-cols-3 gap-3">
           <Stat label={t("activeTokens")} value={String(activeTokenCount)} />
-          <Stat label={t("remainingQuota")} value={formatMoneyCompact(profile.quota)} />
-          <Stat label={t("totalUsed")} value={formatMoneyCompact(profile.used_quota)} />
+          <Link href="/billing?tab=account" className="rounded-sm hover:underline">
+            <Stat label={t("remainingQuota")} value={formatMoneyCompact(profile.quota)} />
+          </Link>
         </div>
       </CardContent>
     </Card>

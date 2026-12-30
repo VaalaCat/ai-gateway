@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
@@ -78,7 +79,8 @@ type CreateRequest struct {
 	Resilience          *models.ChannelResilience `json:"resilience,omitempty"`
 	PriceRatio          *float64                  `json:"price_ratio,omitempty"`
 	Free                *bool                     `json:"free,omitempty"`
-	Limit               *models.ChannelLimit      `json:"limit,omitempty"`
+	DisableAt           int64                     `json:"disable_at"`
+	Quotas              []billing.QuotaSpec       `json:"quotas"`
 	Affinity            *models.ChannelAffinity   `json:"affinity,omitempty"`
 	DisableKeepalive    bool                      `json:"disable_keepalive"`
 }

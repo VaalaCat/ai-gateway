@@ -29,6 +29,11 @@ func (h *Handler) GetProfile(c *app.Context, _ api.EmptyRequest) (ProfileRespons
 		return ProfileResponse{}, api.NotFoundError(consts.ErrNotFound)
 	}
 	user.Password = ""
+	balances, err := q.Billing().WalletBalances([]uint{user.ID})
+	if err != nil {
+		return ProfileResponse{}, api.InternalError("get wallet failed", err)
+	}
+	user.Quota, user.UsedQuota = balances[user.ID].Remaining, balances[user.ID].Used
 
 	resp := ProfileResponse{User: *user}
 	if user.GroupID != 0 {

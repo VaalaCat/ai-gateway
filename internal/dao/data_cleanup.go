@@ -23,7 +23,9 @@ var (
 type CleanupTablePolicy string
 
 const (
-	CleanupTablePolicyPlain CleanupTablePolicy = "plain"
+	CleanupTablePolicyPlain      CleanupTablePolicy = "plain"
+	cleanupTablePolicyAPIBilling CleanupTablePolicy = "api_billing"
+	cleanupTablePolicyQuotaUsage CleanupTablePolicy = "quota_usage"
 )
 
 // CleanupTableSpec is a static, audited mapping from an API table key to its physical table.
@@ -52,12 +54,15 @@ type CleanupTablePreview struct {
 }
 
 type CleanupBatchResult struct {
-	Deleted int64
-	HasMore bool
+	Deleted            int64
+	HasMore            bool
+	NextSnapshotMaxKey string
 }
 
 var cleanupTableRegistry = []CleanupTableSpec{
 	{Database: "core", Name: "billing_logs", TimeColumn: "created_at", SnapshotColumn: "id", DeleteKeyColumn: "id", Policy: CleanupTablePolicyPlain},
+	{Database: "core", Name: "api_billing_logs", Policy: cleanupTablePolicyAPIBilling},
+	{Database: "core", Name: "quota_usages", Policy: cleanupTablePolicyQuotaUsage},
 	{Database: "log", Name: "channel_daily_billings", TimeColumn: "date", SnapshotColumn: "id", DeleteKeyColumn: "id", Policy: CleanupTablePolicyPlain},
 	{Database: "log", Name: "request_logs", TimeColumn: "created_at", SnapshotColumn: "id", DeleteKeyColumn: "id", Policy: CleanupTablePolicyPlain},
 	{Database: "log", Name: "request_traces", TimeColumn: "created_at", SnapshotColumn: "id", DeleteKeyColumn: "id", Policy: CleanupTablePolicyPlain},
@@ -105,6 +110,9 @@ func PreviewCleanupTable(ctx context.Context, coreDB, logDB *gorm.DB, req Cleanu
 		return CleanupTablePreview{}, err
 	}
 	db = db.WithContext(ctx)
+	if spec.Policy != CleanupTablePolicyPlain {
+		return previewBillingCleanup(db, spec, req.Cutoff, time.Now())
+	}
 	preview := CleanupTablePreview{Database: spec.Database, Table: spec.Name}
 	if err := db.Table(spec.Name).Count(&preview.Total).Error; err != nil {
 		return CleanupTablePreview{}, err
@@ -137,6 +145,9 @@ func DeleteCleanupTableBatch(ctx context.Context, coreDB, logDB *gorm.DB, req Cl
 	spec, db, err := cleanupTargetDB(coreDB, logDB, req.Database, req.Table)
 	if err != nil {
 		return CleanupBatchResult{}, err
+	}
+	if spec.Policy != CleanupTablePolicyPlain {
+		return deleteBillingCleanupBatch(db.WithContext(ctx), spec, req, time.Now(), limit)
 	}
 	snapshot, err := parseCleanupSnapshot(req.SnapshotMaxKey)
 	if err != nil {

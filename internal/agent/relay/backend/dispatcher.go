@@ -43,7 +43,15 @@ func (d *Dispatcher) Dispatch(rctx *state.RelayContext, a state.Attempt) state.A
 		return state.AttemptResult{Err: fmt.Errorf("no backend for mode %q", string(a.Mode))}
 	}
 	raw := backend.Relay(rctx, a)
-	// 1. 缓存占满输入时保留非缓存桶的零值，仅继续估算缺失的输出。
+	// 1. 失败的尝试只保留上游报告的计数，不估算缺失用量。
+	if raw.Err != nil {
+		raw.TokenSource = string(upstream.TokenSourceNone)
+		if raw.PromptTokens != 0 || raw.CompletionTokens != 0 || raw.CacheReadTokens != 0 || raw.CacheWriteTokens != 0 {
+			raw.TokenSource = string(upstream.TokenSourceProvider)
+		}
+		return raw
+	}
+	// 2. 成功时，缓存占满输入就保留非缓存桶的零值，仅继续估算缺失的输出。
 	estimateBody := rctx.Input.Body
 	cacheReported := raw.CacheReadTokens > 0 || raw.CacheWriteTokens > 0
 	if raw.PromptTokens == 0 && cacheReported {

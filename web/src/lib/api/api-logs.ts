@@ -1,6 +1,8 @@
 import { useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import { api, ApiError, buildQuery } from "./client";
 import type { RateLimitHit } from "@/lib/types";
+import type { LogFundingSource } from "@/lib/types/budget";
+import { useAuth } from "@/lib/auth";
 
 export function isLogDatabaseUnavailable(error: unknown) {
   return error instanceof ApiError && error.body?.code === "LogDatabaseUnavailable";
@@ -16,7 +18,7 @@ export interface APIBodyCapture {
   truncated?: boolean;
 }
 
-export interface APIRequestLog {
+export interface APIRequestLog extends LogFundingSource {
   id: number;
   request_id: string;
   user_id?: number;
@@ -84,6 +86,8 @@ export interface APIRequestLogParams {
   page?: number;
   page_size?: number;
   user_id?: number;
+  funding_source_id?: number;
+  plan_id?: number;
   api_service_id?: number;
   api_route_id?: number;
   api_upstream_id?: number;
@@ -120,16 +124,18 @@ export function useAPIRequestLogs(
   scope: APIRequestLogScope = "admin",
   options?: Omit<UseQueryOptions<Page<APIRequestLog>>, "queryKey" | "queryFn">,
 ) {
+  const { user } = useAuth();
   return useQuery({
-    queryKey: ["api-request-logs", scope, params],
-    queryFn: () => api.get<Page<APIRequestLog>>(`${logEndpoint(scope)}${buildQuery(params)}`),
+    queryKey: ["api-request-logs", scope, user?.user_id, params],
+    queryFn: ({ signal }) => api.get<Page<APIRequestLog>>(`${logEndpoint(scope)}${buildQuery(params)}`, { signal }),
     ...options,
   });
 }
 
 export function useAPIRequestTrace(requestID: string | null, scope: APIRequestLogScope = "admin") {
+  const { user } = useAuth();
   return useQuery({
-    queryKey: ["api-request-trace", scope, requestID],
+    queryKey: ["api-request-trace", scope, user?.user_id, requestID],
     queryFn: () => getAPIRequestTrace(requestID!, scope),
     enabled: Boolean(requestID),
   });

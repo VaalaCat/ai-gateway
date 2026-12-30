@@ -12,13 +12,18 @@ import (
 )
 
 // UserLoader 通过 sync.fetchEntity 拉取 SyncedUser。
-// 与 TokenLoader 不同，UserLoader 没有副作用 warm。
+// 同时写入响应附带的用户权益。
 type UserLoader struct {
-	Client app.WSClient
+	Client         app.WSClient
+	BudgetReceiver func() func(protocol.BudgetData)
 }
 
 // Load 实现 entitycache.Loader[uint, *protocol.SyncedUser]。
 func (l *UserLoader) Load(ctx context.Context, id uint) (*protocol.SyncedUser, error) {
+	var receiveBudget func(protocol.BudgetData)
+	if l.BudgetReceiver != nil {
+		receiveBudget = l.BudgetReceiver()
+	}
 	resp, err := fetchEntity(ctx, l.Client, events.EntityUser, strconv.FormatUint(uint64(id), 10))
 	if err != nil {
 		return nil, err
@@ -29,6 +34,12 @@ func (l *UserLoader) Load(ctx context.Context, id uint) (*protocol.SyncedUser, e
 	var u protocol.SyncedUser
 	if err := json.Unmarshal(resp.Data, &u); err != nil {
 		return nil, err
+	}
+	if receiveBudget != nil && len(resp.Side) > 0 {
+		var data protocol.BudgetData
+		if json.Unmarshal(resp.Side, &data) == nil {
+			receiveBudget(data)
+		}
 	}
 	return &u, nil
 }

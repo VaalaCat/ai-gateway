@@ -36,6 +36,9 @@ func setupTestDB(t *testing.T) *gorm.DB {
 	if err := models.AutoMigrate(db); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.AutoMigrate(&models.Quota{}, &models.QuotaUsage{}); err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 

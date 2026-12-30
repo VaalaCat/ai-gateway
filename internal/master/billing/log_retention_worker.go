@@ -145,7 +145,28 @@ func (w *LogRetentionWorker) RunOnce(ctx context.Context) error {
 	if days < consts.MinimumBillingLogRetentionDays || days > consts.MaximumBillingLogRetentionDays {
 		return fmt.Errorf("billing log retention days must be between %d and %d", consts.MinimumBillingLogRetentionDays, consts.MaximumBillingLogRetentionDays)
 	}
-	cutoff := w.now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
+	// 1. 按写入时间清理 通用 API 账单，保留至少完整的队列重试期。
+	now := w.now().UTC()
+	cutoff := now.Add(-time.Duration(days) * 24 * time.Hour)
+	apiBillingCutoff := cutoff
+	if latest := now.Add(-72 * time.Hour); apiBillingCutoff.After(latest) {
+		apiBillingCutoff = latest
+	}
+	for {
+		ids := w.db.WithContext(ctx).Model(&models.APIBillingLog{}).
+			Select("request_id").Where("created_at < ?", apiBillingCutoff.Unix()).Order("created_at, request_id").Limit(w.batchLimit)
+		batch := w.db.WithContext(ctx).Where("request_id IN (?)", ids).Delete(&models.APIBillingLog{})
+		if batch.Error != nil {
+			return batch.Error
+		}
+		if batch.RowsAffected < int64(w.batchLimit) {
+			break
+		}
+		if err := waitForRetentionTimer(ctx, w.batchPause); err != nil {
+			return err
+		}
+	}
+	// 2. 清理过期模型账单。
 	cursor := dao.BillingLogDeleteCursor{}
 	for {
 		batch, err := dao.DeleteBillingLogsBeforeBatch(ctx, w.db, cutoff, cursor, w.batchLimit)

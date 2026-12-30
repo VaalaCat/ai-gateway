@@ -5,16 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"gorm.io/gorm"
 )
 
 // tokenFetchHandler 处理 sync.fetchEntity 的 entity=token 路径。
-// Side 字段附带 SyncedUser，避免 agent 端再发一次 fetchEntity 拿 user。
-type tokenFetchHandler struct{}
+// Side 附带用户、专属路由和计费数据。
+type tokenFetchHandler struct{ budget budgetLoader }
 
-func (tokenFetchHandler) Fetch(ctx context.Context, q dao.AdminQuery, key string) (
+func (h tokenFetchHandler) Fetch(ctx context.Context, q dao.AdminQuery, key string) (
 	json.RawMessage, json.RawMessage, bool, error,
 ) {
 	if err := context.Cause(ctx); err != nil {
@@ -52,26 +53,21 @@ func (tokenFetchHandler) Fetch(ctx context.Context, q dao.AdminQuery, key string
 			return nil, nil, false, err
 		}
 	}
+	owners := []billing.QuotaOwner{{OwnerType: billing.OwnerToken, OwnerID: token.ID}}
+	if user != nil {
+		owners = append(owners, billing.QuotaOwner{OwnerType: billing.OwnerUser, OwnerID: user.ID})
+	}
+	budget := h.budget.load(ctx, owners)
 	side, err := json.Marshal(protocol.TokenFetchSide{
 		SchemaVersion: protocol.TokenFetchSideSchemaV1,
 		User:          user,
 		TokenRoutings: routingMap(routings),
+		Budget:        budget,
 	})
 	if err != nil {
 		return nil, nil, false, err
 	}
 	return data, side, true, nil
-}
-
-// marshalSyncedUser 是旧调用方使用的兼容包装；严格 fetch 路径使用 findSyncedUser
-// 区分 not-found 与 backend error。
-// GroupID 为 0 时归一化为 1（default group），与 hub.handleFullSync 一致。
-func syncedUser(q dao.AdminQuery, userID uint) *protocol.SyncedUser {
-	user, err := findSyncedUser(q, userID)
-	if err != nil {
-		return nil
-	}
-	return user
 }
 
 func findSyncedUser(q dao.AdminQuery, userID uint) (*protocol.SyncedUser, error) {
@@ -83,17 +79,5 @@ func findSyncedUser(q dao.AdminQuery, userID uint) (*protocol.SyncedUser, error)
 	if gid == 0 {
 		gid = 1
 	}
-	return &protocol.SyncedUser{ID: user.ID, GroupID: gid, Quota: user.Quota}, nil
-}
-
-func marshalSyncedUser(q dao.AdminQuery, userID uint) json.RawMessage {
-	user := syncedUser(q, userID)
-	if user == nil {
-		return nil
-	}
-	b, err := json.Marshal(user)
-	if err != nil {
-		return nil
-	}
-	return b
+	return &protocol.SyncedUser{ID: user.ID, GroupID: gid}, nil
 }

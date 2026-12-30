@@ -304,6 +304,9 @@ func newLegacyDashboardTestCtx(t *testing.T) (*Handler, *gorm.DB, app.Applicatio
 	if db.Migrator().HasTable(&models.BillingLog{}) || db.Migrator().HasTable(&models.BillingHourlyBucket{}) {
 		t.Fatal("legacy fixture unexpectedly contains split billing tables")
 	}
+	if err := db.AutoMigrate(&models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := models.SeedDefaultUserGroup(db); err != nil {
 		t.Fatalf("seed legacy group: %v", err)
 	}
@@ -313,6 +316,9 @@ func newLegacyDashboardTestCtx(t *testing.T) (*Handler, *gorm.DB, app.Applicatio
 	application := app.NewApplication()
 	application.SetCoreDB(db)
 	application.SetEventBus(eventbus.NewMemoryBus())
+	if _, err := dao.NewAdminMutation(dao.NewContext(application)).Billing().EnsureWallet(1, 1200, 200); err != nil {
+		t.Fatal(err)
+	}
 	return &Handler{}, db, application
 }
 
@@ -332,9 +338,15 @@ func newDashboardTestCtx(t *testing.T) (*Handler, *gorm.DB, app.Application) {
 	if err := db.Create(&models.User{ID: 1, GroupID: 1, Username: "alice", Quota: 1000, UsedQuota: 200}).Error; err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
+	if err := db.AutoMigrate(&models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}); err != nil {
+		t.Fatal(err)
+	}
 
 	application := app.NewApplication()
 	application.SetCoreDB(db)
+	if _, err := dao.NewAdminMutation(dao.NewContext(application)).Billing().EnsureWallet(1, 1200, 200); err != nil {
+		t.Fatal(err)
+	}
 	logDB, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "log.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatalf("open log sqlite: %v", err)

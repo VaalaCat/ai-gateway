@@ -51,6 +51,60 @@ func TestMigrateCoreDBOwnsOnlyCoreTables(t *testing.T) {
 	assertNoForeignKeys(t, db)
 }
 
+func TestBillingCoreSchema(t *testing.T) {
+	core, logs := openSplitTestDB(t), openSplitTestDB(t)
+	require.NoError(t, MigrateCoreDB(core))
+	require.NoError(t, MigrateLogDB(logs))
+	for _, table := range []string{"plans", "funding_sources", "quotas", "quota_usages", "api_billing_logs"} {
+		require.True(t, core.Migrator().HasTable(table), table)
+		require.False(t, logs.Migrator().HasTable(table), table)
+	}
+	require.False(t, core.Migrator().HasTable("api_settlement_receipts"))
+	require.True(t, core.Migrator().HasColumn("billing_logs", "funding_source_id"))
+	require.True(t, core.Migrator().HasColumn("billing_logs", "started_at"))
+}
+
+func TestLogFundingSourceMigratesExistingRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	open := func() (*gorm.DB, *sql.DB) {
+		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		return db, sqlDB
+	}
+	tables := []string{"request_logs", "api_request_logs"}
+	db, conn := open()
+	require.NoError(t, MigrateLogDB(db))
+	for _, table := range tables {
+		// 准备没有扣款来源列的旧日志库。
+		for _, column := range []string{"funding_source_id", "funding_source_name", "plan_id"} {
+			if db.Migrator().HasColumn(table, column) {
+				require.NoError(t, db.Exec("ALTER TABLE "+table+" DROP COLUMN "+column).Error)
+			}
+		}
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (request_id, total_cost) VALUES ('old', 42)").Error)
+	}
+	require.NoError(t, conn.Close())
+	for range 2 {
+		func() {
+			db, conn := open()
+			defer func() { require.NoError(t, conn.Close()) }()
+			require.NoError(t, MigrateLogDB(db))
+			for _, table := range tables {
+				var totalCost int64
+				var sourceID, planID uint
+				var sourceName string
+				require.NoError(t, db.Raw("SELECT total_cost, funding_source_id, funding_source_name, plan_id FROM "+table+" WHERE request_id = 'old'").Row().Scan(&totalCost, &sourceID, &sourceName, &planID))
+				require.EqualValues(t, 42, totalCost)
+				require.Zero(t, sourceID)
+				require.Empty(t, sourceName)
+				require.Zero(t, planID)
+			}
+		}()
+	}
+}
+
 func TestMigrateCoreDBAutoBanRuntimeColumnsAreNonNull(t *testing.T) {
 	db := openSplitTestDB(t)
 	require.NoError(t, MigrateCoreDB(db))

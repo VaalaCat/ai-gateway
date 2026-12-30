@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import { MoreHorizontal, Plus } from "lucide-react";
 
 import { DataTable } from "@/components/data-table/data-table";
+import { QuotaEditor } from "@/components/billing/quota-editor";
 import { DataTableColumnHeader } from "@/components/data-table/column-header";
 import { FilterableToolbar } from "@/components/data-table/filterable-toolbar";
 import { createSelectionColumn } from "@/components/data-table/selection-column";
@@ -555,7 +556,8 @@ function TokensPageContent() {
         expandedState={expandedState}
         onExpandedStateChange={setExpandedState}
         getRowId={(row) => String(row.id)}
-        renderExpandedRow={(row) => <TokenDetailPanel token={row.original} />}
+        expandedRowWidth="viewport"
+        renderExpandedRow={(row) => <div className="flex flex-col gap-3"><TokenDetailPanel token={row.original} />{isAdmin && <QuotaEditor key={row.original.id} ownerType="token" ownerId={row.original.id}/>}</div>}
       />
 
       {batchEditOpen && (

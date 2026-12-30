@@ -75,6 +75,9 @@ func (h *WebSocketHandler) Serve(ctx context.Context, rc *RequestContext) (retur
 
 	lease, err := h.picker.Pick(rc.Route.BackendID, apiattempt.APIProtocolWebSocket, rc.RequestID)
 	if err != nil || lease == nil || !lease.valid() {
+		if generationErr := rc.checkPermissionGeneration(); generationErr != nil {
+			return generationErr
+		}
 		result.ErrorStage, result.ErrorCode = "upstream_pick", CodeUnavailable
 		if err == nil {
 			err = ErrExecutionUnavailable
@@ -90,6 +93,9 @@ func (h *WebSocketHandler) Serve(ctx context.Context, rc *RequestContext) (retur
 
 	permit, err := h.acquireUpstreamLimiter(ctx, rc, lease.Upstream.ID)
 	if err != nil {
+		if generationErr := rc.checkPermissionGeneration(); generationErr != nil {
+			return generationErr
+		}
 		mergeRateLimitResult(result, rateLimitResult(err))
 		result.ErrorStage, result.ErrorCode = "limiter", ErrorCode(err)
 		return err
@@ -100,6 +106,9 @@ func (h *WebSocketHandler) Serve(ctx context.Context, rc *RequestContext) (retur
 	}
 
 	target, header, err := buildWebSocketUpstreamRequest(rc, lease)
+	if generationErr := rc.checkPermissionGeneration(); generationErr != nil {
+		return generationErr
+	}
 	if err != nil {
 		result.ErrorStage, result.ErrorCode = "request_build", ErrorCode(err)
 		return err

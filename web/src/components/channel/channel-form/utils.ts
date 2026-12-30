@@ -257,40 +257,6 @@ export function stringifyAffinity(a: AffinityOverride): string {
   return Object.keys(cleaned).length ? JSON.stringify(cleaned) : "";
 }
 
-/* ── parseLimit / stringifyLimit ──────────────────────────────────────── */
-
-export type ChannelLimit = NonNullable<Channel["limit"]>;
-
-export function parseLimit(raw: string): ChannelLimit {
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return {};
-  }
-}
-
-export function stringifyLimit(l: ChannelLimit): string {
-  const hasRules = Array.isArray(l.rules) && l.rules.length > 0;
-  const hasCutoff = typeof l.disable_at === "number" && l.disable_at > 0;
-  if (!hasRules && !hasCutoff) return "";
-  return JSON.stringify(l);
-}
-
-// 发送给平台 channel API 的 limit 统一使用这条路径：空对象是显式清空，
-// 非正阈值和非正截止时间均是编辑中的半成品，不能写入后端。
-export function serializeChannelLimitForPayload(raw: string): ChannelLimit {
-  const limit = parseLimit(raw);
-  const rules = (limit.rules ?? []).filter((rule) => rule.threshold > 0);
-  const disableAt = typeof limit.disable_at === "number" && limit.disable_at > 0
-    ? limit.disable_at
-    : undefined;
-  return {
-    ...(disableAt !== undefined && { disable_at: disableAt }),
-    ...(rules.length > 0 && { rules }),
-  };
-}
-
 /* ── mapChannelToForm (used by edit-mode initial fill) ───────────────── */
 
 export function mapChannelToForm(channel: Channel): ChannelForm {
@@ -330,7 +296,8 @@ export function mapChannelToForm(channel: Channel): ChannelForm {
     price_ratio: String(channel.price_ratio ?? 1),
     free: !!channel.free,
     resilience: stringifyResilience(channel.resilience ?? {}),
-    limit: stringifyLimit(channel.limit ?? {}),
+    disable_at: channel.disable_at ?? 0,
+    quotas: channel.quotas ?? [],
     affinity: stringifyAffinity(channel.affinity ?? {}),
   };
 }

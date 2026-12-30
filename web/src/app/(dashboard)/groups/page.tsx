@@ -44,6 +44,8 @@ import { StatusBadge } from "@/components/business/status-badge";
 import { StatusSelect } from "@/components/business/status-select";
 import { DeleteConfirm } from "@/components/business/delete-confirm";
 import { DateCell } from "@/components/business/date-cell";
+import { QuotaEditor } from "@/components/billing/quota-editor";
+import { useAuth } from "@/lib/auth";
 
 import { ApiError } from "@/lib/api/client";
 import { formatErrorToast } from "@/lib/api/error-toast";
@@ -60,6 +62,8 @@ import type { UserGroup } from "@/lib/types";
 export default function UserGroupsPage() {
   const t = useTranslations("userGroups");
   const tc = useTranslations("common");
+  const budget = useTranslations("budget");
+  const {isAdmin} = useAuth();
 
   const [page, pageSize, setPagination] = usePaginationState(PAGE_SIZES.DEFAULT);
 
@@ -82,9 +86,9 @@ export default function UserGroupsPage() {
     pageSize,
     ...(filterValues.search ? { search: String(filterValues.search) } : {}),
     ...(filterValues.status ? { status: String(filterValues.status) } : {}),
-  });
+  }, {enabled:isAdmin});
 
-  const groups = data?.data ?? [];
+  const groups = isAdmin ? data?.data ?? [] : [];
   const total = data?.total ?? 0;
   const pageCount = Math.ceil(total / pageSize) || 1;
 
@@ -207,6 +211,7 @@ export default function UserGroupsPage() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                {isAdmin && <DropdownMenuItem onSelect={() => row.toggleExpanded()}>{budget("manageQuotas")}</DropdownMenuItem>}
                 <DropdownMenuItem asChild>
                   <Link href={`/groups/detail?id=${g.id}`}>{tc("edit")}</Link>
                 </DropdownMenuItem>
@@ -246,6 +251,9 @@ export default function UserGroupsPage() {
       <div className="space-y-4">
 
       <DataTable
+        getRowId={(row) => String(row.id)}
+        expandedRowWidth="viewport"
+        renderExpandedRow={isAdmin ? ({original}) => <QuotaEditor key={original.id} ownerType="group" ownerId={original.id}/> : undefined}
         columns={columns}
         data={groups}
         loading={isLoading}

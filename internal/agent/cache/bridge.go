@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
@@ -124,27 +125,34 @@ func (b *WSBridge) Start() {
 		b.Client.OnNotification(consts.RPCSyncAutoAddrUpdate, directAddressesHandler)
 	}
 
-	b.Client.OnNotification(consts.RPCSyncUserQuota, func(ctx context.Context, params json.RawMessage) (any, error) {
-		var users []protocol.SyncedUser
-		if err := json.Unmarshal(params, &users); err != nil {
-			b.Logger.Error("invalid sync.userQuota", zap.Error(err))
-			return nil, nil
+	if b.Syncer != nil && controlSession != nil && b.Store != nil {
+		register := b.Client.OnNotification
+		if inline, ok := b.Client.(inlineNotificationRegistrar); ok {
+			register = inline.OnNotificationInline
 		}
-		apply := func() {
-			for _, u := range users {
-				b.Store.SetUserQuota(u.ID, u.Quota)
+		register(consts.RPCSyncQuotaUsages, func(_ context.Context, params json.RawMessage) (any, error) {
+			var rows []billing.QuotaUsage
+			if err := json.Unmarshal(params, &rows); err != nil {
+				return nil, err
 			}
-		}
-		if b.Syncer == nil || controlSession == nil {
-			apply()
+			_ = b.Syncer.withCurrentControlSession(controlSession, func() error {
+				b.Store.ApplyQuotaUsages(rows)
+				return nil
+			})
 			return nil, nil
-		}
-		_ = b.Syncer.withCurrentControlSession(controlSession, func() error {
-			apply()
-			return nil
 		})
-		return nil, nil
-	})
+		register(consts.RPCSyncBudgetChanged, func(_ context.Context, params json.RawMessage) (any, error) {
+			var change protocol.BudgetChanged
+			if err := json.Unmarshal(params, &change); err != nil {
+				return nil, err
+			}
+			_ = b.Syncer.withCurrentControlSession(controlSession, func() error {
+				b.Store.InvalidateBudget(change.Owners)
+				return nil
+			})
+			return nil, nil
+		})
+	}
 
 	b.Client.OnNotification(consts.RPCSyncForceFullSync, func(ctx context.Context, params json.RawMessage) (any, error) {
 		if b.Syncer == nil {

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master/connectivity"
@@ -174,7 +175,7 @@ func NewHub(
 		GetVersion:          getVersion,
 		now:                 time.Now,
 		pending:             make(map[string]pendingCall),
-		fetchRegistry:       NewFetchRegistry(cipher),
+		fetchRegistry:       newFetchRegistry(cipher, budgetLoader{application: application, logger: logger}),
 		apiFullSyncRegistry: NewAPIFullSyncRegistry(cipher, getVersion),
 		done:                make(chan struct{}),
 		sessionChange:       make(chan struct{}, 1),
@@ -801,6 +802,9 @@ func (h *Hub) newControlRequestHandlers() map[string]controlRequestHandler {
 		},
 		consts.RPCSyncFetchEntity: func(ctx context.Context, conn *ws.Conn, _ string, _ uint64, req *jsonrpc.Request) {
 			h.handleFetchEntity(ctx, conn, req)
+		},
+		consts.RPCSyncFetchBudget: func(ctx context.Context, conn *ws.Conn, _ string, _ uint64, req *jsonrpc.Request) {
+			h.handleFetchBudget(ctx, conn, req)
 		},
 		consts.RPCSyncFetchUserAPIRoles: func(ctx context.Context, conn *ws.Conn, _ string, _ uint64, req *jsonrpc.Request) {
 			h.handleAPIRoleSetFetch(ctx, conn, req, (APIRoleSetFetcher{}).FetchUser)
@@ -1695,6 +1699,7 @@ func (h *Hub) handleFullSync(ctx context.Context, conn *ws.Conn, req *jsonrpc.Re
 	var snapshotMaxID uint
 	var baseVersion int64
 	var snapshotContract string
+	var budgetOwners []billing.QuotaOwner
 
 	switch params.Entity {
 	case events.EntityToken:
@@ -1705,6 +1710,9 @@ func (h *Hub) handleFullSync(ctx context.Context, conn *ws.Conn, req *jsonrpc.Re
 		records, t, _ := q.Channel().List(dao.ListOptions{Page: params.Page, PageSize: params.PageSize}, dao.ChannelListFilter{})
 		total = t
 		items, _ = json.Marshal(records)
+		for _, channel := range records {
+			budgetOwners = append(budgetOwners, billing.QuotaOwner{OwnerType: billing.OwnerChannel, OwnerID: channel.ID})
+		}
 	case events.EntityModelV1:
 		records, t, _ := q.ModelConfig().List(dao.ListOptions{Page: params.Page, PageSize: params.PageSize}, dao.ModelConfigListFilter{})
 		total = t
@@ -1846,6 +1854,9 @@ func (h *Hub) handleFullSync(ctx context.Context, conn *ws.Conn, req *jsonrpc.Re
 		}
 		total = t
 		items, _ = json.Marshal(records)
+		for _, group := range records {
+			budgetOwners = append(budgetOwners, billing.QuotaOwner{OwnerType: billing.OwnerGroup, OwnerID: group.ID})
+		}
 
 	case events.EntityUser:
 		users, t, err := q.User().List(
@@ -1889,6 +1900,7 @@ func (h *Hub) handleFullSync(ctx context.Context, conn *ws.Conn, req *jsonrpc.Re
 		hasMore = int64(offset+params.PageSize) < total
 	}
 	resp := protocol.FullSyncResponse{
+		Budget:           (budgetLoader{application: h.App, logger: h.Logger}).load(ctx, budgetOwners),
 		Items:            items,
 		Total:            total,
 		Page:             params.Page,

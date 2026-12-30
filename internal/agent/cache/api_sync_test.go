@@ -9,12 +9,206 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/agent/cache/entitycache"
+	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
+	"github.com/VaalaCat/ai-gateway/internal/models"
+	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/events"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/sourcegraph/conc"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
+
+type apiRefreshTestClient struct {
+	call func(context.Context, string, any) (json.RawMessage, error)
+}
+
+func (c *apiRefreshTestClient) Call(ctx context.Context, method string, args any) (json.RawMessage, error) {
+	return c.call(ctx, method, args)
+}
+func (*apiRefreshTestClient) OnNotification(string, app.NotificationHandler) {}
+func (*apiRefreshTestClient) Notify(string, any) error                       { return nil }
+func (*apiRefreshTestClient) ReadLoop()                                      {}
+func (*apiRefreshTestClient) Close() error                                   { return nil }
+
+func completeAPIForRefreshTest(t *testing.T, index *APIIndex) {
+	t.Helper()
+	require.NoError(t, index.ReplaceServices([]protocol.SyncedAPIService{{ID: 1, Slug: "before", Status: 1}}))
+	require.NoError(t, index.ReplaceRoutes(nil))
+	require.NoError(t, index.ReplaceUpstreams(nil))
+	require.NoError(t, index.ReplaceRoles(nil))
+	require.NoError(t, index.ReplaceUserGroupRoleSets(nil))
+}
+
+func TestAPIRefreshKeepsConfigRestrictionsFromValidatedPage(t *testing.T) {
+	grant := protocol.APIPermissionGrant{Resource: string(models.APIResourceRoute), ResourceID: 2, Action: string(models.APIPermissionInvoke)}
+	for _, entity := range []string{events.EntityAPIService, events.EntityAPIRole} {
+		t.Run(entity, func(t *testing.T) {
+			store := NewStore(nil, config.AgentCacheConfig{})
+			t.Cleanup(store.Close)
+			index := store.APIIndex
+			completeAPIForRefreshTest(t, index)
+			require.NoError(t, index.ReplaceServices([]protocol.SyncedAPIService{
+				{ID: 1, Slug: "before", Status: 1}, {ID: 3, Slug: "not-yet-seen", Status: 1},
+			}))
+			require.NoError(t, index.ReplaceRoutes([]protocol.SyncedAPIRoute{{ID: 2, ServiceID: 1, Slug: "invoke", Status: 1}}))
+			require.NoError(t, index.ReplaceRoles([]protocol.SyncedAPIRole{
+				{ID: 1, Permissions: []protocol.APIPermissionGrant{grant}},
+				{ID: 3, Permissions: []protocol.APIPermissionGrant{grant}},
+			}))
+			// Master 第一页明确禁用服务或收回角色权限，续页超时。
+			client := &apiRefreshTestClient{call: func(_ context.Context, _ string, args any) (json.RawMessage, error) {
+				req := args.(protocol.FullSyncRequest)
+				if req.Entity != entity {
+					return emptyAPIFullSyncResponse(1), nil
+				}
+				if req.AfterID != 0 {
+					return nil, context.DeadlineExceeded
+				}
+				page := protocol.FullSyncResponse{Version: 1, BaseVersion: 1, Keyset: true, HasMore: true,
+					LastID: 1, SnapshotMaxID: 3, SnapshotContract: protocol.APIFullSyncSnapshotContractV1}
+				if entity == events.EntityAPIService {
+					return marshalAPIFullSync([]protocol.SyncedAPIService{{ID: 1, Slug: "before", Status: 0}}, page), nil
+				}
+				return marshalAPIFullSync([]protocol.SyncedAPIRole{{ID: 1, Permissions: []protocol.APIPermissionGrant{
+					{Resource: string(models.APIResourceRoute), ResourceID: 99, Action: string(models.APIPermissionInvoke)},
+				}}}, page), nil
+			}}
+			syncer := NewSyncer(store, client, nil, zap.NewNop(), time.Hour)
+			session := syncer.CurrentControlSession()
+			require.ErrorIs(t, syncer.refreshAPIForSession(t.Context(), session), context.DeadlineExceeded)
+			require.True(t, syncer.EndControlSession(session))
+			require.True(t, index.AllReady())
+			_, found := index.load().servicesByID[3]
+			require.True(t, found, "未拉到的服务不能当成已删除")
+			if entity == events.EntityAPIService {
+				_, err := index.FindServiceRoute("before", "invoke")
+				require.ErrorIs(t, err, ErrAPIServiceNotFound)
+				return
+			}
+			require.False(t, index.AllowsInvoke([]uint{1}, 1, 2), "撤销的权限不能恢复")
+			require.False(t, index.AllowsInvoke([]uint{1}, 1, 99), "新授权不能提前发布")
+			require.True(t, index.AllowsInvoke([]uint{3}, 1, 2), "未拉到的角色不能当成已删除")
+		})
+	}
+}
+
+func TestReconnectKeepsCompleteAPIUntilRefresh(t *testing.T) {
+	ctx := t.Context()
+	var unexpectedRPC atomic.Int32
+	oldClient := &apiRefreshTestClient{call: func(context.Context, string, any) (json.RawMessage, error) {
+		unexpectedRPC.Add(1)
+		return nil, errors.New("offline RPC")
+	}}
+	store := NewStore(oldClient, config.AgentCacheConfig{})
+	t.Cleanup(store.Close)
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	for _, token := range []bool{false, true} {
+		roleCache, err := entitycache.NewLRUCache(entitycache.Config[uint, *protocol.APIRoleSet]{
+			Capacity: 8,
+			Loader:   apiRoleSetLoader{store: store, client: oldClient, token: token},
+			Now:      func() time.Time { return time.Unix(0, clock.Load()) },
+			Refresh: func() entitycache.RefreshConfig {
+				return entitycache.RefreshConfig{RefreshAfter: time.Minute, RefreshTimeout: time.Second}
+			},
+			Lifecycle: store.cacheLifecycle,
+		})
+		require.NoError(t, err)
+		if token {
+			store.tokenAPIRoleSets = roleCache
+		} else {
+			store.userAPIRoleSets = roleCache
+		}
+	}
+	syncer := NewSyncer(store, oldClient, nil, zap.NewNop(), time.Hour)
+	index := store.APIIndex
+	require.False(t, index.AllReady(), "冷启动不能使用空缓存")
+	completeAPIForRefreshTest(t, index)
+	store.SetVersion(900)
+	store.SetUserAPIRoleSet(7, &protocol.APIRoleSet{RoleIDs: []uint{1}})
+	store.SetTokenAPIRoleSet(8, &protocol.APIRoleSet{RoleIDs: []uint{2}})
+	store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 1})
+	store.SetToken(&models.Token{ID: 8, Key: "token-8", UserID: 7, Status: 1, APIRoleMode: models.APIRoleModeExplicit})
+	require.True(t, syncer.EndControlSession(syncer.CurrentControlSession()))
+	clock.Add(int64(24 * time.Hour))
+	require.True(t, index.AllReady())
+	userRoles, found, err := store.FindUserAPIRoleSet(ctx, 7)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, []uint{1}, userRoles.RoleIDs)
+	tokenRoles, found, err := store.FindTokenAPIRoleSet(ctx, 8)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, []uint{2}, tokenRoles.RoleIDs)
+	require.Eventually(t, func() bool { _, active := store.ResourceCounts(); return active == 0 }, time.Second, time.Millisecond)
+	require.Zero(t, unexpectedRPC.Load())
+
+	lastPage := make(chan struct{})
+	releasePage := make(chan struct{})
+	newClient := &apiRefreshTestClient{call: func(ctx context.Context, method string, args any) (json.RawMessage, error) {
+		switch method {
+		case consts.RPCSyncFullSync:
+			switch args.(protocol.FullSyncRequest).Entity {
+			case events.EntityAPIService:
+				return marshalAPIFullSync([]protocol.SyncedAPIService{{ID: 1, Slug: "after", Status: 1}}, protocol.FullSyncResponse{
+					Version: 1, BaseVersion: 1, Keyset: true, LastID: 1, SnapshotMaxID: 1,
+					SnapshotContract: protocol.APIFullSyncSnapshotContractV1,
+				}), nil
+			case events.EntityUserGroupAPIRoleSet:
+				close(lastPage)
+				select {
+				case <-releasePage:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return emptyAPIFullSyncResponse(1), nil
+		case consts.RPCSyncFetchUserAPIRoles:
+			return json.Marshal(protocol.APIRoleSetFetchResult{PrincipalID: 7, Exists: true, RoleSet: protocol.APIRoleSet{RoleIDs: []uint{1, 3}}})
+		case consts.RPCSyncFetchTokenAPIRoles:
+			return json.Marshal(protocol.APIRoleSetFetchResult{PrincipalID: 8, Exists: true, RoleSet: protocol.APIRoleSet{RoleIDs: []uint{2, 4}}})
+		case consts.RPCSyncFetchEntity:
+			var data json.RawMessage
+			if args.(protocol.FetchEntityRequest).Entity == events.EntityUser {
+				data = json.RawMessage(`{"id":7,"group_id":2}`)
+			} else {
+				data = json.RawMessage(`{"id":8,"key":"token-8","user_id":7,"status":1,"api_role_mode":"inherit"}`)
+			}
+			return json.Marshal(protocol.FetchEntityResponse{Found: true, Data: data})
+		default:
+			return nil, fmt.Errorf("unexpected RPC %s", method)
+		}
+	}}
+	session := syncer.BeginControlSession(newClient)
+	done := make(chan error, 1)
+	go func() { done <- syncer.refreshAPIForSession(ctx, session) }()
+	select {
+	case <-lastPage:
+	case <-time.After(time.Second):
+		t.Fatal("未开始最后一类 API 配置的同步")
+	}
+	require.True(t, index.AllReady())
+	require.Equal(t, "before", index.load().servicesByID[1].Slug)
+	store.SetUserAPIRoleSet(21, &protocol.APIRoleSet{RoleIDs: []uint{10}})
+	before := store.APIPermissionGeneration()
+	close(releasePage)
+	require.NoError(t, <-done)
+	require.Same(t, index, store.APIIndex)
+	require.Equal(t, "after", index.load().servicesByID[1].Slug)
+	require.Greater(t, store.APIPermissionGeneration(), before)
+	userRoles, _, err = store.FindUserAPIRoleSet(ctx, 7)
+	require.NoError(t, err)
+	require.Equal(t, []uint{1, 3}, userRoles.RoleIDs)
+	_, cached := store.userAPIRoleSets.Peek(21)
+	require.False(t, cached, "刷新开始后写入的角色不能进入新一代")
+	user, _, _ := store.FindUser(ctx, 7)
+	require.Equal(t, uint(2), user.GroupID)
+	token, _, _ := store.FindTokenByID(ctx, 8)
+	require.Equal(t, models.APIRoleModeInherit, token.APIRoleMode)
+}
 
 func TestAPIFullSyncRetainsAll501KeysetRows(t *testing.T) {
 	first := make([]protocol.SyncedAPIService, 500)
@@ -443,7 +637,7 @@ func TestAPIFullSyncOldControlSessionCannotCommit(t *testing.T) {
 	require.False(t, exists)
 }
 
-func TestBeginControlSessionNilResetsAPIReadiness(t *testing.T) {
+func TestBeginControlSessionNilKeepsAPIReadiness(t *testing.T) {
 	syncer := newAgentRouteTestSyncer(&agentRouteSyncClient{})
 	index := syncer.Store.APIIndex
 	require.NoError(t, index.ReplaceServices(nil))
@@ -454,10 +648,10 @@ func TestBeginControlSessionNilResetsAPIReadiness(t *testing.T) {
 	require.NoError(t, index.RequireReady())
 
 	require.Nil(t, syncer.BeginControlSession(nil))
-	require.ErrorIs(t, index.RequireReady(), ErrAPICacheNotReady)
+	require.NoError(t, index.RequireReady())
 }
 
-func TestControlSessionChangesCannotBecomeVisibleBeforeAPIReadinessClears(t *testing.T) {
+func TestControlSessionChangesKeepAPIReadyForConcurrentReaders(t *testing.T) {
 	tests := []struct {
 		name    string
 		change  func(*Syncer, *ControlSession) <-chan struct{}
@@ -520,8 +714,10 @@ func TestControlSessionChangesCannotBecomeVisibleBeforeAPIReadinessClears(t *tes
 			<-changeDone
 			<-observed
 
-			require.False(t, observedEarly, "control session mutation was visible while API readiness was still ready")
-			require.ErrorIs(t, index.RequireReady(), ErrAPICacheNotReady)
+			if observedEarly {
+				require.NoError(t, index.RequireReady())
+			}
+			require.NoError(t, index.RequireReady())
 		})
 	}
 }

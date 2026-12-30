@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/durhist"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/tpshist"
@@ -248,6 +249,22 @@ type TPSHistogramRow struct {
 }
 
 type AdminBillingQuery interface {
+	ListFundingSources(userID uint, at time.Time) ([]billing.FundingSource, error)
+	ListFundingSourcesForUsers(userIDs []uint, at time.Time) ([]billing.FundingSource, error)
+	ListQuotas(owners []billing.QuotaOwner, at time.Time) ([]billing.Quota, error)
+	LoadQuotaUsages(keys []billing.QuotaUsageKey) ([]billing.QuotaUsage, error)
+	WalletBalances(userIDs []uint) (map[uint]WalletBalance, error)
+	GetPlan(id uint) (*models.Plan, error)
+	ListPlans(opts ListOptions) ([]models.Plan, int64, error)
+	ListPlanRecords(opts ListOptions, ids []uint, purchasableOnly bool) ([]models.Plan, int64, error)
+	GetQuotaRecord(id uint) (*models.Quota, error)
+	ListQuotaUsageRecords(opts ListOptions, owner billing.QuotaOwner, quotaID uint, period *int64, metric billing.Metric) ([]QuotaUsageRecord, int64, error)
+	FindFundingOperation(userID uint, operationID string) (*models.FundingSource, error)
+	GetFundingSource(id uint) (*models.FundingSource, error)
+	ListFundingRecords(opts ListOptions, ids []uint, userID uint) ([]models.FundingSource, int64, error)
+	// ListFundingSourceOptions 分页返回指定用户的扣款来源选项。
+	ListFundingSourceOptions(opts ListOptions, userID uint) ([]FundingSourceOption, int64, error)
+	ListQuotaRecords(opts ListOptions, ids []uint, owner billing.QuotaOwner) ([]models.Quota, int64, error)
 	ListTokenBilling(opts ListOptions, filter TokenBillingListFilter) ([]TokenBillingListItem, int64, error)
 	GetTokenDaily(tokenID uint, filter TokenBillingListFilter) ([]TokenBillingDailyItem, error)
 	GetBillingOverview(filter TokenBillingListFilter) (*BillingOverview, error)
@@ -280,6 +297,21 @@ type PrivateChannelByModelItem struct {
 }
 
 type AdminBillingMutation interface {
+	ApplyQuotaDeltas(deltas []billing.QuotaUsage) error
+	EnsureWallet(userID uint, limit, used int64) (uint, error)
+	AdjustWallet(userID uint, delta int64) error
+	LockBillingUser(userID uint) (bool, error)
+	CreatePlan(plan *models.Plan) error
+	UpdatePlan(plan *models.Plan) error
+	DeletePlan(id uint) error
+	SetPlanPurchasable(id uint, purchasable bool) error
+	UpdateFundingSource(id uint, name *string, priority *int, expiresAt *int64) (*models.FundingSource, error)
+	EndFundingSource(id uint, at time.Time) error
+	CreateFundingSource(source *models.FundingSource, quotas []billing.QuotaSpec) error
+	CreateQuota(quota *billing.Quota) error
+	UpdateQuota(id uint, spec billing.QuotaSpec, at time.Time) (uint, error)
+	EndQuota(id uint, at time.Time) error
+	SetQuotaUsage(id uint, at time.Time, periodStart, used int64) error
 	UpsertHourlyBucket(log *models.UsageLog) error
 	UpsertDurationHistogram(log *models.UsageLog) error
 	UpsertTTFTHistogram(log *models.UsageLog) error

@@ -25,7 +25,6 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	masterapiusage "github.com/VaalaCat/ai-gateway/internal/master/apiusage"
-	"github.com/VaalaCat/ai-gateway/internal/master/billing"
 	masterlogqueue "github.com/VaalaCat/ai-gateway/internal/master/logqueue"
 	msync "github.com/VaalaCat/ai-gateway/internal/master/sync"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -1674,43 +1673,14 @@ func TestLifecycleShutdownDeadlineCancelsMasterWorkersBeforeClosingDB(t *testing
 	})
 	heartbeat.Touch("agent-a", 1)
 
-	limitEntered := make(chan struct{}, 1)
-	limitCanceled := make(chan error, 1)
-	releaseLimit := make(chan struct{})
-	defer close(releaseLimit)
-	if err := db.Callback().Query().Before("gorm:query").Register("test:block_limit_query", func(tx *gorm.DB) {
-		if tx.Statement.Table != "channels" {
-			return
-		}
-		select {
-		case limitEntered <- struct{}{}:
-		default:
-		}
-		select {
-		case <-tx.Statement.Context.Done():
-			select {
-			case limitCanceled <- context.Cause(tx.Statement.Context):
-			default:
-			}
-		case <-releaseLimit:
-		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	application := app.NewApplication()
-	application.SetCoreDB(db)
-	limit := billing.NewLimitEvaluator(application, nil, zap.NewNop(), time.Nanosecond)
-
-	srv := &Server{DB: db, Logger: zap.NewNop(), Heartbeat: heartbeat, LimitEvaluator: limit}
+	srv := &Server{DB: db, Logger: zap.NewNop(), Heartbeat: heartbeat}
 	root := srv.lifecycleContext()
 	srv.Version.Store(1)
 	if !srv.startVersionPersistence(root) {
 		t.Fatal("startVersionPersistence rejected before shutdown")
 	}
 	heartbeat.Start(root)
-	limit.Start()
 	<-heartbeatEntered
-	<-limitEntered
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -1719,7 +1689,6 @@ func TestLifecycleShutdownDeadlineCancelsMasterWorkersBeforeClosingDB(t *testing
 	}
 	for name, canceled := range map[string]<-chan error{
 		"heartbeat": heartbeatCanceled,
-		"limit":     limitCanceled,
 		"version":   versionCanceled,
 	} {
 		select {

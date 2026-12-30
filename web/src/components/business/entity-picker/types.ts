@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 export type AdminScope = "self" | "all";
 
 export interface EntityPickerQuery {
+	ownerUserId?: number;
 	apiServiceId?: number;
 	apiRouteId?: number;
 	disabled?: boolean;

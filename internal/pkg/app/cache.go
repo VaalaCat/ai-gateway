@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/VaalaCat/ai-gateway/internal/settings"
@@ -42,7 +44,6 @@ type Store interface {
 
 	// --- User 操作 ---
 	GetUser(ctx context.Context, id uint) *protocol.SyncedUser
-	SetUserQuota(id uint, quota int64) // 更新已缓存 user 的 Quota;不在缓存则忽略
 
 	// --- BYOK 私有 channel ---
 	GetVisiblePrivateChannelsForUser(userID uint, model string) []*protocol.SyncedPrivateChannel
@@ -71,6 +72,12 @@ type Store interface {
 
 	// --- 事件处理 ---
 	HandleSyncEvent(entity, action string, data []byte)
+}
+
+// BudgetReader 为请求检查提供一次批量额度读取。
+type BudgetReader interface {
+	// GetBudget 批量读取一次请求需要的计费规则与用量。
+	GetBudget(ctx context.Context, owners []billing.QuotaOwner, at time.Time) protocol.BudgetData
 }
 
 // Syncer 缓存同步器

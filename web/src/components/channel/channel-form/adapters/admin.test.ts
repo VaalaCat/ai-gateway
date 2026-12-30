@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { emptyForm } from "../types";
-import { mapChannelToForm, serializeChannelLimitForPayload } from "../utils";
+import { mapChannelToForm } from "../utils";
 import type { Channel } from "@/lib/types";
 import type { BYOKChannelDetail } from "@/lib/api/byok-channels";
 import {
@@ -41,27 +41,11 @@ describe("admin channel payloads", () => {
     expect(byokChannelAdapter.hiddenFields?.has("public_display_name")).toBe(true);
   });
 
-  it("uses the shared limit serializer to remove unfinished rules and non-positive cutoff", () => {
-    const raw = JSON.stringify({
-      disable_at: 0,
-      rules: [
-        { metric: "calls", window: "daily", threshold: 0 },
-        { metric: "cost", window: "monthly", threshold: 12, cost_basis: "raw" },
-      ],
-    });
-    const expected = {
-      rules: [{ metric: "cost", window: "monthly", threshold: 12, cost_basis: "raw" }],
-    };
-
-    expect(serializeChannelLimitForPayload(raw)).toEqual(expected);
-    expect(buildAdminCreatePayload({ ...emptyForm, limit: raw }).limit).toEqual(expected);
-  });
-
-  it("keeps an explicit empty limit object so a partial update can clear it", () => {
-    expect(serializeChannelLimitForPayload(JSON.stringify({
-      disable_at: -1,
-      rules: [{ metric: "calls", window: "daily", threshold: -1 }],
-    }))).toEqual({});
+  it("sends independent cutoff and quota rules, preserving untouched rules on edit", () => {
+    const form = mapChannelToForm({disable_at:1893456000,quotas:[{metric:"calls",limit:10,period:{kind:"weekly"}}]} as Channel);
+    expect(buildAdminCreatePayload(form)).toMatchObject({disable_at:1893456000,quotas:form.quotas});
+    expect(buildAdminUpdatePayload({...form,disable_at:0},form).fields).not.toHaveProperty("quotas");
+    expect(buildAdminUpdatePayload({...form,disable_at:0,quotas:[]},form).fields).toMatchObject({disable_at:0,quotas:[]});
   });
 });
 

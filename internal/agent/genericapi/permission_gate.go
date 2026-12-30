@@ -36,6 +36,12 @@ func (g *PermissionGate) AllowInvoke(
 	if g == nil || g.tokens == nil || g.roleSets == nil || g.index == nil {
 		return ErrPermissionFactsUnavailable
 	}
+	// 1. 记录读取 Token 和角色前的授权代号。
+	generation, hasGeneration := g.roleSets.(interface{ APIPermissionGeneration() uint64 })
+	var before uint64
+	if hasGeneration {
+		before = generation.APIPermissionGeneration()
+	}
 	if err := g.index.RequireReady(); err != nil {
 		return err
 	}
@@ -61,6 +67,9 @@ func (g *PermissionGate) AllowInvoke(
 	allowed, err := g.index.CheckInvoke(roleSet.RoleIDs, serviceID, routeID)
 	if err != nil {
 		return err
+	}
+	if hasGeneration && before != generation.APIPermissionGeneration() {
+		return ErrPermissionFactsUnavailable
 	}
 	if !allowed {
 		return ErrAPIForbidden

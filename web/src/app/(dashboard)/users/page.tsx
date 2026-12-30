@@ -48,9 +48,10 @@ import { DateCell } from "@/components/business/date-cell";
 import { MoneyCell } from "@/components/business/money-cell";
 import { EntityPicker } from "@/components/business/entity-picker/entity-picker";
 
-import { useUsers, useCreateUser, useDeleteUser, useUpdateQuota } from "@/lib/api/users";
+import { useUsers, useCreateUser, useDeleteUser } from "@/lib/api/users";
 import { formatErrorToast } from "@/lib/api/error-toast";
-import { humanizeNumberUnit } from "@/lib/utils/number-unit";
+import { UserBillingAccount } from "@/components/billing/funding-sources";
+import { useAuth } from "@/lib/auth";
 import { PAGE_SIZES } from "@/lib/constants";
 import type { User } from "@/lib/types";
 
@@ -66,6 +67,8 @@ export default function UsersPage() {
 function UsersPageContent() {
   const t = useTranslations("users");
   const tc = useTranslations("common");
+  const budget = useTranslations("budget");
+  const {isAdmin} = useAuth();
 
   const [page, pageSize, setPagination] = usePaginationState(PAGE_SIZES.DEFAULT);
 
@@ -93,9 +96,9 @@ function UsersPageContent() {
     ...(filterValues.search ? { search: String(filterValues.search) } : {}),
     ...(filterValues.role ? { role: String(filterValues.role) } : {}),
     ...(filterValues.group_id ? { group_id: Number(filterValues.group_id) } : {}),
-  });
+  }, {enabled:isAdmin});
 
-  const users = data?.data ?? [];
+  const users = isAdmin ? data?.data ?? [] : [];
   const total = data?.total ?? 0;
   const pageCount = Math.ceil(total / pageSize) || 1;
 
@@ -108,21 +111,16 @@ function UsersPageContent() {
 
   const createMutation = useCreateUser();
   const deleteMutation = useDeleteUser();
-  const quotaMutation = useUpdateQuota();
 
   const [createOpen, setCreateOpen] = useState(false);
   const [editItem, setEditItem] = useState<User | null>(null);
   const [dismissedTargetId, setDismissedTargetId] = useState<string | null>(null);
   const [deleteItem, setDeleteItem] = useState<User | null>(null);
-  const [quotaItem, setQuotaItem] = useState<User | null>(null);
 
   // Create form state
   const [createForm, setCreateForm] = useState<{
     username: string; password: string; role: string; group_id: number | undefined;
   }>({ username: "", password: "", role: "1", group_id: undefined });
-  // Quota form state
-  const [quotaDelta, setQuotaDelta] = useState("");
-  const quotaDeltaMoney = humanizeNumberUnit(quotaDelta, "quota");
   const linkedEditItem = targetId && targetId !== dismissedTargetId
     ? users.find((user) => String(user.id) === targetId) ?? null
     : null;
@@ -156,18 +154,6 @@ function UsersPageContent() {
       await deleteMutation.mutateAsync(deleteItem.id);
       toast.success(tc("success"));
       setDeleteItem(null);
-    } catch (e) {
-      toast.error(formatErrorToast(e, tc("error")));
-    }
-  };
-
-  const handleQuota = async () => {
-    if (!quotaItem) return;
-    try {
-      await quotaMutation.mutateAsync({ id: quotaItem.id, delta: Number(quotaDelta) });
-      toast.success(tc("success"));
-      setQuotaItem(null);
-      setQuotaDelta("");
     } catch (e) {
       toast.error(formatErrorToast(e, tc("error")));
     }
@@ -247,9 +233,7 @@ function UsersPageContent() {
             <DropdownMenuItem onClick={() => setEditItem(row.original)}>
               {tc("edit")}
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => { setQuotaItem(row.original); setQuotaDelta(""); }}>
-              {t("adjustQuota")}
-            </DropdownMenuItem>
+            {isAdmin && <DropdownMenuItem onSelect={() => row.toggleExpanded()}>{budget("manageAccount")}</DropdownMenuItem>}
             <DropdownMenuItem asChild>
               <Link href={`/admin/byok?owner_id=${row.original.id}`}>
                 View BYOK Channels
@@ -277,6 +261,9 @@ function UsersPageContent() {
       <div className="space-y-4">
 
       <DataTable
+        getRowId={(row) => String(row.id)}
+        expandedRowWidth="viewport"
+        renderExpandedRow={isAdmin ? ({original}) => <UserBillingAccount key={original.id} user={original}/> : undefined}
         columns={columns}
         data={users}
         loading={isLoading}
@@ -378,35 +365,6 @@ function UsersPageContent() {
           user={activeEditItem}
         />
       )}
-
-      {/* Quota Dialog */}
-      <Dialog open={!!quotaItem} onOpenChange={(open) => { if (!open) setQuotaItem(null); }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("adjustQuota")}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label>{t("quotaDelta")}</Label>
-              <Input
-                type="number"
-                value={quotaDelta}
-                onChange={(e) => setQuotaDelta(e.target.value)}
-              />
-              {quotaDeltaMoney && Number(quotaDelta) !== 0 && (
-                <p className="text-sm text-muted-foreground tabular-nums">
-                  ≈ {quotaDeltaMoney} USD
-                </p>
-              )}
-              <p className="text-sm text-muted-foreground">{t("quotaDeltaHint")}</p>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setQuotaItem(null)}>{tc("cancel")}</Button>
-            <Button onClick={handleQuota} disabled={quotaMutation.isPending}>{tc("save")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       <DeleteConfirm
         open={!!deleteItem}

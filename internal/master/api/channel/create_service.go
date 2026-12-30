@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -48,7 +50,8 @@ type AdminChannelCreateInput struct {
 	Resilience          models.ChannelResilience
 	PriceRatio          float64
 	Free                bool
-	Limit               models.ChannelLimit
+	DisableAt           int64
+	Quotas              []billing.QuotaSpec
 	Auth                models.ChannelAuth
 	Affinity            models.ChannelAffinity
 }
@@ -71,7 +74,7 @@ func buildAdminChannelCreateInput(req CreateRequest) (AdminChannelCreateInput, e
 		HeaderOverride: req.HeaderOverride, Tag: req.Tag, Remark: req.Remark, Setting: req.Setting,
 		Organization: req.Organization, APIVersion: req.ApiVersion, TestModel: req.TestModel,
 		AutoBan: req.AutoBan, StatusCodeMapping: req.StatusCodeMapping, OtherSettings: req.OtherSettings,
-		DisableKeepalive: req.DisableKeepalive, PriceRatio: 1,
+		DisableKeepalive: req.DisableKeepalive, PriceRatio: 1, DisableAt: req.DisableAt, Quotas: req.Quotas,
 	}
 	if req.Resilience != nil {
 		input.Resilience = *req.Resilience
@@ -81,9 +84,6 @@ func buildAdminChannelCreateInput(req CreateRequest) (AdminChannelCreateInput, e
 	}
 	if req.Free != nil {
 		input.Free = *req.Free
-	}
-	if req.Limit != nil {
-		input.Limit = *req.Limit
 	}
 	if req.Affinity != nil {
 		input.Affinity = *req.Affinity
@@ -139,7 +139,7 @@ func buildAdminChannel(input AdminChannelCreateInput) (models.Channel, error) {
 	if err := validatePriceRatio(input.PriceRatio); err != nil {
 		return models.Channel{}, err
 	}
-	if err := input.Limit.Validate(); err != nil {
+	if err := validateChannelBudget(input.DisableAt, input.Quotas); err != nil {
 		return models.Channel{}, err
 	}
 	if err := input.Affinity.Validate(); err != nil {
@@ -175,7 +175,7 @@ func buildAdminChannel(input AdminChannelCreateInput) (models.Channel, error) {
 		ProxyURL: input.ProxyURL, HeaderOverride: input.HeaderOverride,
 		DisableKeepalive: input.DisableKeepalive,
 		Resilience:       datatypes.NewJSONType(input.Resilience), PriceRatio: input.PriceRatio,
-		Free: input.Free, Limit: datatypes.NewJSONType(input.Limit),
+		Free: input.Free, DisableAt: input.DisableAt, Quotas: input.Quotas,
 	}, nil
 }
 
@@ -185,11 +185,17 @@ func createAdminChannels(c *app.Context, inputs []AdminChannelCreateInput) ([]mo
 		return nil, err
 	}
 	daoCtx := dao.NewContextWithContext(c.App, c.RequestContext())
-	if err := dao.RunInTx(daoCtx, func(txCtx dao.Context) error {
+	if err := dao.RunInCoreTx(daoCtx, func(txCtx dao.Context) error {
 		m := dao.NewAdminMutation(txCtx)
+		at := time.Now()
 		for i := range channels {
 			if err := m.Channel().Create(&channels[i]); err != nil {
 				return err
+			}
+			for _, spec := range channels[i].Quotas {
+				if err := m.Billing().CreateQuota(&billing.Quota{OwnerType: billing.OwnerChannel, OwnerID: channels[i].ID, QuotaSpec: spec, StartsAt: at}); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -197,7 +203,9 @@ func createAdminChannels(c *app.Context, inputs []AdminChannelCreateInput) ([]mo
 		return nil, api.ConflictError("create channels failed", err)
 	}
 	for i := range channels {
-		if err := events.PublishChannelCreate(c.RequestContext(), c.GetBus(), channels[i]); err != nil && c.Logger != nil {
+		channel := channels[i]
+		channel.Quotas = nil
+		if err := events.PublishChannelCreate(c.RequestContext(), c.GetBus(), channel); err != nil && c.Logger != nil {
 			// behavior change: a committed create remains successful when cache notification is delayed.
 			c.Logger.Warn("publish channel.create failed after commit", zap.Uint("channel_id", channels[i].ID), zap.Error(err))
 		}

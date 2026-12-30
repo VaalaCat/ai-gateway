@@ -157,7 +157,6 @@ func (stubStore) GetChannelsForModel(string) []*models.Channel       { return ni
 func (stubStore) RebuildModelIndex()                                 {}
 func (stubStore) GetAllModelNames() []string                         { return nil }
 func (stubStore) GetUser(context.Context, uint) *protocol.SyncedUser { return nil }
-func (stubStore) SetUserQuota(uint, int64)                           {}
 func (stubStore) GetVisiblePrivateChannelsForUser(uint, string) []*protocol.SyncedPrivateChannel {
 	return nil
 }

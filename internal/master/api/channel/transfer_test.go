@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
 	"github.com/VaalaCat/ai-gateway/internal/master/channelfile"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -18,9 +20,69 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/pkg/events"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
+
+func TestChannelQuotaFormAndTransfer(t *testing.T) {
+	db := setupTestDB(t)
+	ctx, _ := newBatchEditTestContext(t, db, nil)
+	h := &Handler{}
+	period := billing.Period{Kind: billing.PeriodDaily}
+	created, err := h.Create(ctx, CreateRequest{Name: "quota-source", DisableAt: 1893456000, Quotas: []billing.QuotaSpec{{Metric: billing.MetricCalls, Limit: 20, Period: period}}})
+	require.NoError(t, err)
+	var rules []models.Quota
+	require.NoError(t, db.Find(&rules).Error)
+	require.Len(t, rules, 1)
+	id, quotaID := rules[0].OwnerID, rules[0].ID
+	require.Equal(t, created.Value.ID, id)
+	used := models.QuotaUsage{QuotaID: quotaID, Metric: billing.MetricCalls, PeriodStart: period.StartAt(time.Now()), Used: 9}
+	require.NoError(t, db.Create(&used).Error)
+	requestID := fmt.Sprint(id)
+	updated, err := h.Update(ctx, UpdateRequest{ID: requestID, Fields: map[string]any{
+		"status": float64(0), "quotas": []billing.QuotaSpec{{Metric: billing.MetricCalls, Limit: 30, Period: period}},
+	}})
+	require.NoError(t, err)
+	require.EqualValues(t, 1893456000, updated.DisableAt)
+	require.EqualValues(t, 30, updated.Quotas[0].Limit)
+	_, err = h.BatchEdit(ctx, BatchEditRequest{IDs: []int64{int64(id)}, Fields: map[string]any{
+		"disable_at": float64(0), "quotas": []billing.QuotaSpec{{Metric: billing.MetricCalls, Limit: 40, Period: period}},
+	}})
+	require.NoError(t, err)
+	got, err := h.Get(ctx, api.IDPathRequest{ID: requestID})
+	require.NoError(t, err)
+	require.Equal(t, uint(id), got.ID)
+	require.Zero(t, got.DisableAt)
+	require.Zero(t, got.Status)
+	require.EqualValues(t, 40, got.Quotas[0].Limit)
+	require.NoError(t, db.Find(&rules).Error)
+	require.Len(t, rules, 1)
+	require.Equal(t, quotaID, rules[0].ID)
+	var usages []models.QuotaUsage
+	require.NoError(t, db.Find(&usages).Error)
+	require.Equal(t, []models.QuotaUsage{used}, usages)
+
+	envelope, err := exportAdminChannels(ctx, channelfile.Selection[ExportFilter]{Mode: "ids", IDs: []uint{id}})
+	require.NoError(t, err)
+	var body bytes.Buffer
+	require.NoError(t, channelfile.Encode(&body, envelope))
+	for _, field := range []string{`"owner_id"`, `"quota_id"`, `"period_start"`, `"used"`, `"limit_state"`} {
+		require.NotContains(t, body.String(), field)
+	}
+	status, response := runAdminChannelImport(t, db, false, body.String())
+	require.Equal(t, http.StatusCreated, status, string(response))
+	require.NoError(t, db.Order("id").Find(&rules).Error)
+	require.Len(t, rules, 2)
+	require.NotEqual(t, id, rules[1].OwnerID)
+	require.NotEqual(t, quotaID, rules[1].ID)
+	require.EqualValues(t, 40, rules[1].Limit)
+	require.NoError(t, db.Find(&usages).Error)
+	require.Equal(t, []models.QuotaUsage{used}, usages)
+	_, err = h.Update(ctx, UpdateRequest{ID: requestID, Fields: map[string]any{"quotas": []any{}}})
+	require.NoError(t, err)
+	got, err = h.Get(ctx, api.IDPathRequest{ID: requestID})
+	require.NoError(t, err)
+	require.Empty(t, got.Quotas)
+}
 
 func TestAdminChannelTransferMapping(t *testing.T) {
 	t.Run("success exports plaintext and typed fields", func(t *testing.T) {
@@ -28,7 +90,6 @@ func TestAdminChannelTransferMapping(t *testing.T) {
 			ChannelCore: models.ChannelCore{Name: "main", Status: 0, Type: 1, Weight: 2},
 			Key:         "secret", Models: "a,b", ModelMapping: `{"a":"upstream"}`,
 			PublicDisplayName: "OpenAI US",
-			Limit:             datatypes.NewJSONType(models.ChannelLimit{}),
 		}
 		file, err := adminChannelToFile(row)
 		if err != nil {

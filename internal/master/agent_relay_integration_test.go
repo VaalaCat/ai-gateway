@@ -315,7 +315,7 @@ func (c *visiblePrivateChannelClient) Call(_ context.Context, method string, par
 	switch request.Entity {
 	case events.EntityUser:
 		response.Found = true
-		response.Data, _ = json.Marshal(protocol.SyncedUser{ID: c.visibleUserID, GroupID: 1, Quota: 1000})
+		response.Data, _ = json.Marshal(protocol.SyncedUser{ID: c.visibleUserID, GroupID: 1})
 	case events.EntityPrivateChannel:
 		c.loads.Add(1)
 		if request.Key == fmt.Sprint(c.visibleUserID) {
@@ -530,6 +530,7 @@ func newAgentRouteUsageDB(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, models.AutoMigrate(db))
+	require.NoError(t, db.AutoMigrate(&models.BillingLog{}, &models.Quota{}, &models.FundingSource{}, &models.QuotaUsage{}))
 	require.NoError(t, db.Create(&models.ModelConfig{ModelName: "gpt-4o", Status: consts.StatusEnabled}).Error)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	return db

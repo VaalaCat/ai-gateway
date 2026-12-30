@@ -243,6 +243,10 @@ func TestRequestedFullSyncCoalesces100RequestsIntoRunningAndPendingPass(t *testi
 	case <-time.After(5 * time.Second):
 		t.Fatal("requested full-sync pass 2 did not reach the script entity")
 	}
+	// API 配置在其他配置之后成组发布。
+	require.Eventually(t, func() bool {
+		return store.APIIndex.AllReady() && len(client.apiRequestsForPass(2)) == len(requestedFullSyncAPIEntities)
+	}, time.Second, time.Millisecond)
 	require.NoError(t, store.APIIndex.RequireReady())
 	for pass := 1; pass <= 2; pass++ {
 		requests := client.apiRequestsForPass(pass)

@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/agent"
+	"github.com/VaalaCat/ai-gateway/internal/config"
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	masterdatabase "github.com/VaalaCat/ai-gateway/internal/master/database"
 	masterhistorybackfill "github.com/VaalaCat/ai-gateway/internal/master/historybackfill"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -16,8 +20,153 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
 )
+
+func TestUnifiedBillingUpgradeTwice(t *testing.T) {
+	for _, layout := range []string{"legacy-single", "split", "split-log-unavailable"} {
+		t.Run(layout, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := testDatabaseRuntimeConfig(dir)
+			old := cfg.Master.LegacyDBPath
+			if layout != "legacy-single" {
+				old = cfg.Master.DBPath
+			}
+			var db *gorm.DB
+			var err error
+			if layout == "legacy-single" {
+				createLegacyDatabase(t, old)
+				db, err = masterdatabase.NewConnector().OpenCore(old)
+				require.NoError(t, err)
+			} else {
+				db = openMigratedCore(t, old)
+				require.NoError(t, db.Create(&models.HistoryMigration{ID: 1, State: string(masterhistorybackfill.StateCompleted), SourceKind: string(masterdatabase.LegacyLayoutNone)}).Error)
+				require.NoError(t, db.Exec("ALTER TABLE users ADD COLUMN quota INTEGER DEFAULT 0").Error)
+				require.NoError(t, db.Exec("ALTER TABLE users ADD COLUMN used_quota INTEGER DEFAULT 0").Error)
+				require.NoError(t, db.Exec("INSERT INTO users(id,username,quota,used_quota) VALUES (1,'legacy',1000,200)").Error)
+			}
+			require.NoError(t, db.Exec("INSERT INTO users(id,username,quota,used_quota) VALUES (2,'legacy-debt',-300,500)").Error)
+			limits := `{"disable_at":1893456000,"rules":[{"metric":"calls","window":"daily","threshold":10},{"metric":"calls","window":"rolling_days","days":7,"threshold":40}]}`
+			require.NoError(t, db.Exec("INSERT INTO channels(id,name,status,`limit`) VALUES (1,'old-manual',0,?)", limits).Error)
+			usageDB := db
+			if layout == "split" {
+				usageDB, err = masterdatabase.NewConnector().OpenLog(cfg.Master.LogDBPath)
+				require.NoError(t, err)
+				require.NoError(t, models.MigrateLogDB(usageDB))
+			}
+			if layout != "split-log-unavailable" {
+				require.NoError(t, usageDB.Create(&models.ChannelDailyBilling{ChannelID: 1, Date: time.Now().UTC().Format("2006-01-02"), RequestCount: 5}).Error)
+			} else {
+				require.NoError(t, os.Mkdir(cfg.Master.LogDBPath, 0o700))
+			}
+			if usageDB != db {
+				closeGormDatabase(usageDB)
+			}
+			agentIDs := []string{"upgrade-a", "upgrade-b"}
+			for _, id := range agentIDs {
+				require.NoError(t, db.Create(&models.Agent{AgentID: id, Name: id, Status: 1, Secret: id + "-secret"}).Error)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, id+".json"), []byte(`{"agent_id":"`+id+`","secret":"`+id+`-secret"}`), 0o600))
+			}
+			closeGormDatabase(db)
+			backup, err := os.ReadFile(old)
+			require.NoError(t, err)
+			backupPath := filepath.Join(dir, "before.core.backup")
+			require.NoError(t, os.WriteFile(backupPath, backup, 0o600))
+			core, notes := observer.New(zap.WarnLevel)
+			var ruleID uint
+			for round := range 2 {
+				srv, err := New(cfg, zap.New(core))
+				require.NoError(t, err)
+				func() {
+					defer func() { require.NoError(t, srv.Shutdown(context.Background())) }()
+					// 两个新版 Agent 每轮用原登记凭据连接已完成迁移的 Master。
+					masterHTTP := httptest.NewServer(srv.Router)
+					defer masterHTTP.Close()
+					for _, id := range agentIDs {
+						agt, err := agent.New(&config.AgentRuntimeConfig{Agent: config.AgentConfig{MasterURL: masterHTTP.URL, CredentialsFile: filepath.Join(dir, id+".json")}}, zap.NewNop())
+						require.NoError(t, err)
+						defer func() { require.NoError(t, agt.Shutdown(context.Background())) }()
+						background, err := agt.PrepareBackground(t.Context())
+						require.NoError(t, err)
+						background.Commit()
+						require.Eventually(t, func() bool { return agt.Store.APIIndex.RequireReady() == nil }, 8*time.Second, 20*time.Millisecond)
+					}
+					require.Equal(t, 2, srv.Hub.ConnectedAgents())
+					balances, err := dao.NewAdminQuery(dao.NewContext(srv.App)).Billing().WalletBalances([]uint{1, 2})
+					require.NoError(t, err)
+					require.Equal(t, map[uint]dao.WalletBalance{1: {Remaining: 1000, Used: 200}, 2: {Remaining: -300, Used: 500}}, balances)
+					var wallets int64
+					require.NoError(t, srv.DB.Model(&models.FundingSource{}).Where("is_wallet = ?", true).Count(&wallets).Error)
+					require.EqualValues(t, 2, wallets)
+					var channel models.Channel
+					require.NoError(t, srv.DB.First(&channel, 1).Error)
+					require.EqualValues(t, 0, channel.Status)
+					require.EqualValues(t, 1893456000, channel.DisableAt)
+					var rules []models.Quota
+					require.NoError(t, srv.DB.Where("owner_type = 'channel' AND owner_id = 1").Find(&rules).Error)
+					require.Len(t, rules, 1)
+					if round == 0 {
+						ruleID = rules[0].ID
+					}
+					require.Equal(t, ruleID, rules[0].ID)
+					var used int64
+					require.NoError(t, srv.DB.Model(&models.QuotaUsage{}).Where("quota_id = ?", ruleID).Select("COALESCE(SUM(used), 0)").Scan(&used).Error)
+					if layout == "split-log-unavailable" {
+						require.Zero(t, used)
+					} else {
+						require.EqualValues(t, 5, used)
+					}
+				}()
+			}
+			require.Equal(t, 1, notes.FilterMessage("旧渠道滚动额度需要手工重配").Len())
+			if layout == "split-log-unavailable" {
+				require.Equal(t, 1, notes.FilterMessage("旧渠道当前周期用量可能少计").Len())
+			}
+			after, err := os.ReadFile(backupPath)
+			require.NoError(t, err)
+			require.Equal(t, backup, after)
+			t.Logf("旧库=%s，二次启动钱包 1000/-300，已用 200/500，手动禁用保持，规则 ID=%d", layout, ruleID)
+		})
+	}
+}
+
+func TestBillingWalletFromLegacySingleDatabase(t *testing.T) {
+	cfg := testDatabaseRuntimeConfig(t.TempDir())
+	createLegacyDatabase(t, cfg.Master.LegacyDBPath)
+	for range 2 {
+		srv, err := New(cfg, zap.NewNop())
+		require.NoError(t, err)
+		balances, err := dao.NewAdminQuery(dao.NewContext(srv.App)).Billing().WalletBalances([]uint{1})
+		require.NoError(t, err)
+		require.Equal(t, dao.WalletBalance{Remaining: 1000, Used: 200}, balances[1])
+		require.NoError(t, srv.Shutdown(context.Background()))
+	}
+}
+
+func TestChannelQuotasFromLegacySingleDatabase(t *testing.T) {
+	cfg := testDatabaseRuntimeConfig(t.TempDir())
+	createLegacyDatabase(t, cfg.Master.LegacyDBPath)
+	db, err := masterdatabase.NewConnector().OpenCore(cfg.Master.LegacyDBPath)
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("INSERT INTO channels(id,name,status,`limit`) VALUES (1, 'legacy-channel', 1, ?)", `{"disable_at":1893456000,"rules":[{"metric":"calls","window":"lifetime","threshold":10}]}`).Error)
+	require.NoError(t, db.Create(&models.ChannelDailyBilling{ChannelID: 1, Date: time.Now().UTC().Format("2006-01-02"), RequestCount: 5}).Error)
+	closeGormDatabase(db)
+	for range 2 {
+		srv, err := New(cfg, zap.NewNop())
+		require.NoError(t, err)
+		var ch models.Channel
+		require.NoError(t, srv.DB.First(&ch, 1).Error)
+		require.EqualValues(t, 1893456000, ch.DisableAt)
+		var quotas []models.Quota
+		require.NoError(t, srv.DB.Where("owner_type = ? AND owner_id = ?", "channel", 1).Find(&quotas).Error)
+		require.Len(t, quotas, 1)
+		var used models.QuotaUsage
+		require.NoError(t, srv.DB.Where("quota_id = ?", quotas[0].ID).Take(&used).Error)
+		require.EqualValues(t, 5, used.Used)
+		require.NoError(t, srv.Shutdown(context.Background()))
+	}
+}
 
 func TestRollingBootstrapIsReadyBeforeHistoryCopy(t *testing.T) {
 	dir := t.TempDir()
@@ -542,7 +691,9 @@ func createLegacyDatabase(t *testing.T, path string) {
 	db, err := masterdatabase.NewConnector().OpenCore(path)
 	require.NoError(t, err)
 	require.NoError(t, models.AutoMigrate(db))
-	require.NoError(t, db.Create(&models.User{ID: 1, Username: "legacy", Quota: 1000}).Error)
+	require.NoError(t, db.Exec("ALTER TABLE users ADD COLUMN quota INTEGER DEFAULT 0").Error)
+	require.NoError(t, db.Exec("ALTER TABLE users ADD COLUMN used_quota INTEGER DEFAULT 0").Error)
+	require.NoError(t, db.Exec("INSERT INTO users(id,username,quota,used_quota) VALUES (1,'legacy',1000,200)").Error)
 	require.NoError(t, db.Create(&models.UsageLog{RequestID: "legacy-request", UserID: 1, ModelName: "legacy-model", PromptTokens: 2, CompletionTokens: 3, TotalCost: 7, CreatedAt: time.Now().Unix(), Status: 1}).Error)
 	closeGormDatabase(db)
 }

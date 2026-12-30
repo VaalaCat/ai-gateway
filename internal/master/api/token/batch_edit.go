@@ -67,7 +67,7 @@ func (h *Handler) BatchEdit(c *app.Context, req BatchEditRequest) (BatchEditResp
 	requestCtx := c.RequestContext()
 	daoCtx := dao.NewContextWithContext(c.App, requestCtx)
 
-	// 2. 在事务内校验字段、所属用户、余额和角色，写入并读取更新后的令牌。
+	// 2. 在事务内校验字段、所属用户和角色，写入并读取更新后的令牌。
 	var updatedTokens []models.Token
 	var roleUpdate *APIRoleUpdateRequest
 	deletedManagedRoles := make(map[uint]uint)
@@ -84,16 +84,6 @@ func (h *Handler) BatchEdit(c *app.Context, req BatchEditRequest) (BatchEditResp
 		}
 		if len(tokens) != len(ids) {
 			return api.NotFoundError(fmt.Sprintf("one or more tokens not found: requested %d, found %d", len(ids), len(tokens)))
-		}
-		if userID != nil && api.StatusEqualsEnabled(updates["status"]) {
-			for _, token := range tokens {
-				if token.Status != consts.StatusEnabled {
-					if err := validateTokenOwnerBalance(query.User(), *userID); err != nil {
-						return err
-					}
-					break
-				}
-			}
 		}
 		if roleUpdate != nil {
 			validator := apirbac.NewTokenRoleAssignmentValidator(query.User(), query.Token(), query.APIRBAC())

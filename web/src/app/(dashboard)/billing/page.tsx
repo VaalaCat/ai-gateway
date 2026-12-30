@@ -66,7 +66,9 @@ import { EntityPicker } from "@/components/business/entity-picker/entity-picker"
 import { buildCacheHitRateColumn, buildTokenBreakdownColumns } from "@/components/business/token-breakdown-columns";
 import { ChannelModelBreakdown } from "@/components/business/channel-model-breakdown";
 import { ChartOptionSelect } from "@/components/business/chart-option-select";
-import { PageLayoutSkeleton } from "@/components/layout/page-layout-skeleton";
+import { Skeleton } from "@/components/ui/skeleton";
+import { BillingAccountView, BillingHistoryView, BillingShopView } from "@/components/billing/account-panel";
+import { PageLayout } from "@/components/layout/page-layout";
 import type {
   BillingChannelRow,
   BillingOverviewResponse,
@@ -77,27 +79,67 @@ function logHref(params: Record<string, string | number | undefined>) {
   return `/logs${buildQuery(params)}`;
 }
 
-function BillingPageSkeleton() {
-  const t = useTranslations("billing");
-
-  return (
-    <PageLayoutSkeleton
-      title={t("title")}
-      description={t("description")}
-      maxWidth="full"
-    />
-  );
-}
-
 export default function BillingPage() {
+  const t = useTranslations("billing");
   return (
-    <Suspense fallback={<BillingPageSkeleton />}>
-      <BillingPageContent />
-    </Suspense>
+    <PageLayout title={t("title")} description={t("description")} maxWidth="full">
+      <Suspense fallback={
+        <Tabs value="consumption">
+          <BillingTabList disabled />
+          <Skeleton className="h-24" />
+        </Tabs>
+      }>
+        <BillingWorkspace />
+      </Suspense>
+    </PageLayout>
   );
 }
 
-function BillingPageContent() {
+function BillingTabList({ disabled }: { disabled?: boolean }) {
+  const t = useTranslations("budget");
+  const billing = useTranslations("billing");
+  return (
+    <TabsList aria-label={billing("title")} className="max-w-full flex-wrap justify-start group-data-[orientation=horizontal]/tabs:h-auto [&>[role=tab]]:h-8">
+      <TabsTrigger value="consumption" disabled={disabled}>{t("consumption")}</TabsTrigger>
+      <TabsTrigger value="account" disabled={disabled}>{t("account")}</TabsTrigger>
+      <TabsTrigger value="shop" disabled={disabled}>{t("shop")}</TabsTrigger>
+    </TabsList>
+  );
+}
+
+function BillingWorkspace() {
+  const t = useTranslations("budget");
+  const search = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const {user} = useAuth();
+  const requested = search.get("tab");
+  const showHistory = search.get("view") === "package-history";
+  const setHistory = (show: boolean) => {
+    const params = new URLSearchParams(search.toString());
+    if (show) params.set("view", "package-history"); else params.delete("view");
+    router.replace(params.size ? `${pathname}?${params}` : pathname, { scroll: false });
+  };
+  const tab = requested === "account" || requested === "shop" ? requested : "consumption";
+  return <Tabs value={tab} onValueChange={(value) => {
+    const params = new URLSearchParams(search.toString());
+    params.delete("view");
+    if (value === "consumption") params.delete("tab"); else params.set("tab", value);
+    router.replace(params.size ? `${pathname}?${params}` : pathname, { scroll: false });
+  }}>
+    <BillingTabList />
+    {tab === "account" && <TabsContent value="account" key={user?.user_id}><BillingAccountView /></TabsContent>}
+    {tab === "shop" && <TabsContent value="shop" key={user?.user_id}><BillingShopView /></TabsContent>}
+    {tab === "consumption" && <TabsContent value="consumption" key={user?.user_id}>
+      {showHistory ? (
+        <BillingHistoryView action={<Button size="sm" variant="outline" onClick={() => setHistory(false)}>{t("backToConsumption")}</Button>} />
+      ) : <BillingPageContent onOpenHistory={() => setHistory(true)} />}
+    </TabsContent>}
+  </Tabs>;
+}
+
+function BillingPageContent({ onOpenHistory }: { onOpenHistory: () => void }) {
+  const budget = useTranslations("budget");
   const t = useTranslations("billing");
   const tc = useTranslations("common");
   const tcf = useTranslations("charts");
@@ -106,7 +148,7 @@ function BillingPageContent() {
   const [tab, setTab] = useState("token");
   const [rebuildOpen, setRebuildOpen] = useState(false);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
-  const rebuildJobs = useRebuildBillingJobs();
+  const rebuildJobs = useRebuildBillingJobs({ enabled: isAdmin });
   const hasRunningRebuild =
     rebuildJobs.data?.jobs?.some((job) => job.status === "running") ?? false;
 
@@ -497,14 +539,14 @@ function BillingPageContent() {
   );
 
   if (loading) {
-    return <BillingPageSkeleton />;
+    return <Skeleton className="h-24" />;
   }
 
   return (
     <div className="space-y-6">
       <ObservabilityHeader
         title={t("title")}
-        subtitle={t("description")}
+        showPageHeader={false}
         range={range}
         onRangeChange={setRange}
         onRefresh={refresh}
@@ -534,7 +576,9 @@ function BillingPageContent() {
             />
           </>
         }
-        headerActions={isAdmin ? (
+        headerActions={<>
+          <Button size="sm" variant="outline" onClick={onOpenHistory}>{budget("history")}</Button>
+          {isAdmin ? (
           <DropdownMenu open={headerMenuOpen} onOpenChange={setHeaderMenuOpen}>
             <TooltipProvider>
               <Tooltip>
@@ -574,7 +618,8 @@ function BillingPageContent() {
               </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
-        ) : undefined}
+          ) : null}
+        </>}
       />
 
       {(() => {

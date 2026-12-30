@@ -44,4 +44,5 @@ type TokenFetchSide struct {
 	SchemaVersion int              `json:"schema_version"`
 	User          *SyncedUser      `json:"user,omitempty"`
 	TokenRoutings *TokenRoutingMap `json:"token_routings,omitempty"`
+	Budget        *BudgetData      `json:"budget,omitempty"`
 }

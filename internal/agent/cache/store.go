@@ -29,21 +29,29 @@ import (
 )
 
 var _ app.Store = (*Store)(nil)
+var _ app.BudgetReader = (*Store)(nil)
 
 type Store struct {
-	tokenStore             *tokenStore
-	users                  entitycache.EntityCache[uint, *protocol.SyncedUser]
-	channels               entitycache.EntityCache[uint, *models.Channel]
-	modelConfigs           entitycache.EntityCache[string, *models.ModelConfig]
-	agents                 entitycache.EntityCache[string, *models.Agent]
-	userGroups             entitycache.EntityCache[uint, *models.UserGroup]
-	modelChannels          utils.SyncMap[string, []*models.Channel]
-	globalRoutings         entitycache.EntityCache[string, *protocol.SyncedRouting]
-	userRoutings           entitycache.EntityCache[uint, *protocol.UserRoutingMap]
-	tokenRoutings          entitycache.EntityCache[uint, *protocol.TokenRoutingMap]
-	visiblePrivateChannels entitycache.EntityCache[uint, *protocol.VisiblePrivateChannelSet]
-	userAPIRoleSets        entitycache.EntityCache[uint, *protocol.APIRoleSet]
-	tokenAPIRoleSets       entitycache.EntityCache[uint, *protocol.APIRoleSet]
+	budget                     *budgetCache
+	tokenStore                 *tokenStore
+	users                      entitycache.EntityCache[uint, *protocol.SyncedUser]
+	channels                   entitycache.EntityCache[uint, *models.Channel]
+	modelConfigs               entitycache.EntityCache[string, *models.ModelConfig]
+	agents                     entitycache.EntityCache[string, *models.Agent]
+	userGroups                 entitycache.EntityCache[uint, *models.UserGroup]
+	modelChannels              utils.SyncMap[string, []*models.Channel]
+	globalRoutings             entitycache.EntityCache[string, *protocol.SyncedRouting]
+	userRoutings               entitycache.EntityCache[uint, *protocol.UserRoutingMap]
+	tokenRoutings              entitycache.EntityCache[uint, *protocol.TokenRoutingMap]
+	visiblePrivateChannels     entitycache.EntityCache[uint, *protocol.VisiblePrivateChannelSet]
+	userAPIRoleSets            *entitycache.LRUCache[uint, *protocol.APIRoleSet]
+	tokenAPIRoleSets           *entitycache.LRUCache[uint, *protocol.APIRoleSet]
+	apiPermissionMu            sync.RWMutex
+	apiPermissionInvalidations uint64
+	apiRoleSession             *ControlSession
+	apiRoleSessionManaged      bool
+	apiRoleLoadsPaused         bool
+	apiRefreshingTokenIDs      map[uint]struct{}
 
 	APIIndex *APIIndex
 
@@ -138,7 +146,8 @@ func NewStore(client app.WSClient, cfg config.AgentCacheConfig) *Store {
 		userCap = 20000
 	}
 
-	users, err := newUserLRU(client, userCap, negTTL, refreshCfg, cacheLifecycle)
+	s.budget = newBudgetCache(max(protocol.FetchBudgetMaxOwners, tokenCap+userCap))
+	users, err := newUserLRU(client, userCap, negTTL, refreshCfg, cacheLifecycle, s.budgetSideReceiver)
 	if err != nil {
 		panic(err)
 	}
@@ -182,12 +191,12 @@ func NewStore(client app.WSClient, cfg config.AgentCacheConfig) *Store {
 	}
 	s.tokenRoutings = tokenRoutings
 
-	s.userAPIRoleSets = newAPIRoleSetLRU(client, false, userCap, negTTL, refreshCfg, cacheLifecycle)
-	s.tokenAPIRoleSets = newAPIRoleSetLRU(client, true, tokenCap, negTTL, refreshCfg, cacheLifecycle)
+	s.userAPIRoleSets = s.newAPIRoleSetLRU(client, false, userCap, negTTL, refreshCfg, cacheLifecycle)
+	s.tokenAPIRoleSets = s.newAPIRoleSetLRU(client, true, tokenCap, negTTL, refreshCfg, cacheLifecycle)
 	s.registerAPIRoleSetInvalidationHandlers()
 	s.tokenStore = newTokenStoreLRU(
 		client, s.users, s.tokenRoutings,
-		tokenCap, negTTL, refreshCfg, cacheLifecycle,
+		tokenCap, negTTL, refreshCfg, cacheLifecycle, s.budgetSideReceiver,
 	)
 
 	pchanCap := cfg.PrivateChannelsCapacity
@@ -231,10 +240,10 @@ func (s *Store) SetLogger(l *zap.Logger) {
 	}
 }
 
-func newUserLRU(client app.WSClient, capacity int, negTTL time.Duration, refreshCfg func() entitycache.RefreshConfig, lifecycle *entitycache.Lifecycle) (entitycache.EntityCache[uint, *protocol.SyncedUser], error) {
+func newUserLRU(client app.WSClient, capacity int, negTTL time.Duration, refreshCfg func() entitycache.RefreshConfig, lifecycle *entitycache.Lifecycle, budgetReceiver func() func(protocol.BudgetData)) (entitycache.EntityCache[uint, *protocol.SyncedUser], error) {
 	var loader entitycache.Loader[uint, *protocol.SyncedUser]
 	if client != nil {
-		loader = &loaders.UserLoader{Client: client}
+		loader = &loaders.UserLoader{Client: client, BudgetReceiver: budgetReceiver}
 	}
 	return entitycache.NewLRUCache(entitycache.Config[uint, *protocol.SyncedUser]{
 		Capacity:    capacity,
@@ -245,24 +254,27 @@ func newUserLRU(client app.WSClient, capacity int, negTTL time.Duration, refresh
 	})
 }
 
-func newAPIRoleSetLRU(
+func (s *Store) newAPIRoleSetLRU(
 	client app.WSClient,
 	token bool,
 	capacity int,
 	negativeTTL time.Duration,
 	refresh func() entitycache.RefreshConfig,
 	lifecycle *entitycache.Lifecycle,
-) entitycache.EntityCache[uint, *protocol.APIRoleSet] {
+) *entitycache.LRUCache[uint, *protocol.APIRoleSet] {
 	var loader entitycache.Loader[uint, *protocol.APIRoleSet]
 	if client != nil {
-		if token {
-			loader = &loaders.TokenAPIRoleSetLoader{Client: client}
-		} else {
-			loader = &loaders.UserAPIRoleSetLoader{Client: client}
-		}
+		loader = apiRoleSetLoader{store: s, client: client, token: token}
 	}
 	cache, err := entitycache.NewLRUCache(entitycache.Config[uint, *protocol.APIRoleSet]{
 		Capacity: capacity, Loader: loader, NegativeTTL: negativeTTL, Refresh: refresh, Lifecycle: lifecycle,
+		PublishRefresh: func(previous, next *protocol.APIRoleSet, missing bool, publish func()) {
+			if missing || !slices.Equal(previous.RoleIDs, next.RoleIDs) {
+				s.APIIndex.publishPermissionChange(publish)
+			} else {
+				publish()
+			}
+		},
 	})
 	if err != nil {
 		panic(err)
@@ -278,12 +290,13 @@ func newTokenStoreLRU(
 	negTTL time.Duration,
 	refreshCfg func() entitycache.RefreshConfig,
 	lifecycle *entitycache.Lifecycle,
+	budgetReceiver func() func(protocol.BudgetData),
 ) *tokenStore {
 	ts := &tokenStore{}
 	var loader entitycache.Loader[string, *models.Token]
 	if client != nil {
 		loader = &loaders.TokenLoader{
-			Client: client, Users: users, TokenRoutings: tokenRoutings,
+			Client: client, Users: users, TokenRoutings: tokenRoutings, BudgetReceiver: budgetReceiver,
 		}
 	}
 	primary, err := entitycache.NewLRUCache(entitycache.Config[string, *models.Token]{
@@ -398,24 +411,29 @@ func (s *Store) SetTokenAPIRoleSet(id uint, roleSet *protocol.APIRoleSet) {
 	}
 }
 
-func (s *Store) DeleteUserAPIRoleSet(id uint)  { s.userAPIRoleSets.Delete(id) }
-func (s *Store) DeleteTokenAPIRoleSet(id uint) { s.tokenAPIRoleSets.Delete(id) }
-
-func (s *Store) ClearAPIRoleSets() {
-	s.userAPIRoleSets.Clear()
-	s.tokenAPIRoleSets.Clear()
+func (s *Store) DeleteUserAPIRoleSet(id uint) {
+	s.apiPermissionMu.Lock()
+	defer s.apiPermissionMu.Unlock()
+	s.userAPIRoleSets.Delete(id)
+	s.apiPermissionInvalidations++
+	s.APIIndex.advancePermissionRevision()
 }
 
-// SetUserQuota 更新已缓存 user 的 Quota 字段;用于配额扣减后的原地刷新。
-// 若 user 不在缓存中则静默忽略（不触发 loader 拉取）。
-func (s *Store) SetUserQuota(id uint, quota int64) {
-	u, ok := s.users.Peek(id)
-	if !ok || u == nil {
-		return
-	}
-	nu := *u
-	nu.Quota = quota
-	s.users.Set(id, &nu)
+func (s *Store) DeleteTokenAPIRoleSet(id uint) {
+	s.apiPermissionMu.Lock()
+	defer s.apiPermissionMu.Unlock()
+	s.tokenAPIRoleSets.Delete(id)
+	s.apiPermissionInvalidations++
+	s.APIIndex.advancePermissionRevision()
+}
+
+func (s *Store) ClearAPIRoleSets() {
+	s.apiPermissionMu.Lock()
+	defer s.apiPermissionMu.Unlock()
+	s.userAPIRoleSets.Clear()
+	s.tokenAPIRoleSets.Clear()
+	s.apiPermissionInvalidations++
+	s.APIIndex.advancePermissionRevision()
 }
 
 // === Channel ===
@@ -519,9 +537,22 @@ func (s *Store) GetUserGroup(id uint) *models.UserGroup {
 	v, _ := s.userGroups.Peek(id)
 	return v
 }
-func (s *Store) SetUserGroup(g *models.UserGroup) { s.userGroups.Set(g.ID, g) }
-func (s *Store) DeleteUserGroup(id uint)          { s.userGroups.Delete(id) }
-func (s *Store) UserGroupCount() int              { return s.userGroups.Len() }
+func (s *Store) SetUserGroup(g *models.UserGroup) {
+	s.apiPermissionMu.Lock()
+	defer s.apiPermissionMu.Unlock()
+	previous, found := s.userGroups.Peek(g.ID)
+	s.userGroups.Set(g.ID, g)
+	if !found || models.UserGroupAccessDisabled(previous) != models.UserGroupAccessDisabled(g) {
+		s.APIIndex.advancePermissionRevision()
+	}
+}
+func (s *Store) DeleteUserGroup(id uint) {
+	s.apiPermissionMu.Lock()
+	defer s.apiPermissionMu.Unlock()
+	s.userGroups.Delete(id)
+	s.APIIndex.advancePermissionRevision()
+}
+func (s *Store) UserGroupCount() int { return s.userGroups.Len() }
 
 // === Bulk Load (FullSync) ===
 
@@ -573,7 +604,7 @@ func (s *Store) LoadAgents(agents []models.Agent) {
 }
 func (s *Store) LoadUserGroups(groups []models.UserGroup) {
 	for i := range groups {
-		s.userGroups.Set(groups[i].ID, &groups[i])
+		s.SetUserGroup(&groups[i])
 	}
 }
 func (s *Store) LoadUsers(users []protocol.SyncedUser) {
@@ -923,6 +954,20 @@ func (s *Store) HandleSyncEvent(entity, action string, data []byte) {
 		if err := json.Unmarshal(data, &token); err != nil {
 			return
 		}
+		s.apiPermissionMu.Lock()
+		defer s.apiPermissionMu.Unlock()
+		previous, cached := s.tokenStore.primary.Peek(token.Key)
+		_, refreshing := s.apiRefreshingTokenIDs[token.ID]
+		authChanged := action == events.ActionDelete || (cached && (previous.APIRoleMode != token.APIRoleMode ||
+			previous.UserID != token.UserID || previous.Status != token.Status || previous.ExpiredAt != token.ExpiredAt)) ||
+			(!cached && refreshing)
+		if authChanged {
+			s.tokenAPIRoleSets.Delete(token.ID)
+			s.APIIndex.advancePermissionRevision()
+		}
+		if authChanged || refreshing {
+			s.apiPermissionInvalidations++
+		}
 		if action == events.ActionDelete {
 			s.tokenStore.Apply(entitycache.ActionDelete, &token)
 		} else {
@@ -1000,14 +1045,22 @@ func (s *Store) HandleSyncEvent(entity, action string, data []byte) {
 			return
 		}
 		if action == events.ActionDelete {
-			s.userGroups.Apply(entitycache.ActionDelete, g.ID, nil)
+			s.DeleteUserGroup(g.ID)
 		} else {
-			s.userGroups.Apply(entitycache.ActionSet, g.ID, &g)
+			s.SetUserGroup(&g)
 		}
 	case events.EntityUser:
 		var u protocol.SyncedUser
 		if err := json.Unmarshal(data, &u); err != nil {
 			return
+		}
+		s.apiPermissionMu.Lock()
+		defer s.apiPermissionMu.Unlock()
+		previous, cached := s.users.Peek(u.ID)
+		if action == events.ActionDelete || (cached && previous.GroupID != u.GroupID) {
+			s.userAPIRoleSets.Delete(u.ID)
+			s.apiPermissionInvalidations++
+			s.APIIndex.advancePermissionRevision()
 		}
 		if action == events.ActionDelete {
 			s.users.Apply(entitycache.ActionDelete, u.ID, nil)

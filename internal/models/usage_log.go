@@ -21,6 +21,10 @@ type UsageLog struct {
 	InputCost          int64  `json:"input_cost"`
 	OutputCost         int64  `json:"output_cost"`
 	TotalCost          int64  `json:"total_cost"`
+	// 扣款来源取自结算时选中的钱包或套餐实例。
+	FundingSourceID   uint   `gorm:"not null;default:0" json:"funding_source_id"`
+	FundingSourceName string `gorm:"not null;default:''" json:"funding_source_name"`
+	PlanID            uint   `gorm:"not null;default:0" json:"plan_id"`
 	// CacheReadCost / CacheWriteCost 是 cache 两桶的实付成本(此前只并进 TotalCost,未单列)。
 	CacheReadCost  int64 `json:"cache_read_cost"`
 	CacheWriteCost int64 `json:"cache_write_cost"`

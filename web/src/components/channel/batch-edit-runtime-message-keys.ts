@@ -7,7 +7,7 @@ export const batchFieldGroupMessageKeys = [
 
 export const batchFieldMessageKeys = [
   "publicDisplayName", "type", "apiKey", "baseUrl", "tag", "remark", "batchEditFieldStatus", "models",
-  "weight", "priority", "testModel", "autoBan", "usageLimit", "batchEditFieldAffinity", "modelMapping",
+  "weight", "priority", "testModel", "autoBan", "batchQuotaRules", "batchCutoff", "batchEditFieldAffinity", "modelMapping",
   "systemPrompt", "roleMapping", "paramOverride", "headerOverride", "supportedApiTypes", "sectionEndpoints",
   "passthroughEnabled", "fieldSystemPromptInInput", "useLegacyAdaptor", "setting", "otherSettings", "proxy",
   "organization", "apiVersion", "disableKeepalive", "statusCodeMapping", "resilienceOverride", "priceRatio", "free", "upstreamAuth",

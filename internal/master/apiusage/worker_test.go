@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,43 @@ import (
 type retryingServiceFinder struct {
 	failures int32
 	calls    atomic.Int32
+}
+
+func TestAPIUsageReplayAfterWorkerRestart(t *testing.T) {
+	application, bus, logs := newAPIUsageSettlerFixture(t)
+	user := models.User{Username: "api-replay", Quota: 100}
+	service := models.APIService{Slug: "replay", Name: "Replay API", PricePerCall: 10}
+	require.NoError(t, application.db.Create(&user).Error)
+	seedAPIWallet(t, application, user.ID, 100)
+	require.NoError(t, application.db.Create(&service).Error)
+	entry := protocol.APIUsageEntry{RequestID: "replayed", UserID: user.ID, APIServiceID: service.ID, ProviderDispatchKnown: true, ProviderDispatched: true}
+	for range 2 {
+		queue := NewQueue(QueueOptions{Capacity: 4, DedupCapacity: 4})
+		settled := &observedAPIUsageSettler{inner: NewMasterAPIUsageSettler(application, bus, nil, logs), done: make(chan error, 1)}
+		worker := NewWorker(WorkerOptions{Queue: queue, Settler: settled, Poll: time.Millisecond})
+		require.NoError(t, queue.Accept(t.Context(), "source", []protocol.APIUsageEntry{entry, entry}))
+		worker.Start(t.Context())
+		select {
+		case err := <-settled.done:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("API worker did not settle")
+		}
+		require.NoError(t, worker.Stop(t.Context()))
+	}
+	require.Len(t, logs.batches, 1)
+	require.Equal(t, dao.WalletBalance{Remaining: 90, Used: 10}, apiWalletForTest(t, application, user.ID))
+}
+
+type observedAPIUsageSettler struct {
+	inner *APIUsageSettler
+	done  chan error
+}
+
+func (s *observedAPIUsageSettler) Settle(ctx context.Context, entry protocol.APIUsageEntry) (APISettlement, error) {
+	result, err := s.inner.Settle(ctx, entry)
+	s.done <- err
+	return result, err
 }
 
 func (f *retryingServiceFinder) FindByID(context.Context, uint) (*models.APIService, error) {

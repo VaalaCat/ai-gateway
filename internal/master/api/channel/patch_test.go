@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/eventbus"
@@ -57,11 +58,7 @@ func TestChannelPatchSuccess(t *testing.T) {
 			},
 			"price_ratio": float64(2.5),
 			"free":        false,
-			"limit": map[string]any{
-				"rules": []any{map[string]any{
-					"metric": "calls", "window": "daily", "threshold": float64(5),
-				}},
-			},
+			"quotas":      []any{map[string]any{"metric": "calls", "limit": float64(5), "period": map[string]any{"kind": "daily"}}},
 			"affinity": map[string]any{
 				"enabled": false,
 				"ttl_sec": float64(0),
@@ -75,18 +72,17 @@ func TestChannelPatchSuccess(t *testing.T) {
 
 		assignments := patch.Assignments()
 		for name := range input {
-			require.Contains(t, assignments, name)
+			if name != "quotas" {
+				require.Contains(t, assignments, name)
+			}
 		}
-		require.Contains(t, assignments, "limit_state")
 		require.Contains(t, assignments, "auto_ban_state")
 		require.Contains(t, assignments, "auto_ban_revision")
-		require.Len(t, assignments, len(input)+3)
+		require.Len(t, assignments, len(input)+1)
 		require.IsType(t, int(0), assignments["status"])
 		require.IsType(t, uint(0), assignments["weight"])
 		require.IsType(t, datatypes.JSONType[models.ChannelResilience]{}, assignments["resilience"])
-		require.IsType(t, datatypes.JSONType[models.ChannelLimit]{}, assignments["limit"])
 		require.IsType(t, datatypes.JSONType[models.ChannelAffinity]{}, assignments["affinity"])
-		require.IsType(t, datatypes.JSONType[models.ChannelDisableState]{}, assignments["limit_state"])
 
 		candidate := models.Channel{
 			ChannelCore: models.ChannelCore{Name: "valid"},
@@ -143,10 +139,8 @@ func TestChannelPatchSuccess(t *testing.T) {
 			}),
 			PriceRatio: 2.5,
 			Free:       false,
-			Limit: datatypes.NewJSONType(models.ChannelLimit{
-				Rules: []models.LimitRule{{Metric: "calls", Window: "daily", Threshold: 5}},
-			}),
-			LimitState: datatypes.NewJSONType(models.ChannelDisableState{}),
+			Quotas:     []billing.QuotaSpec{{Metric: billing.MetricCalls, Limit: 5, Period: billing.Period{Kind: billing.PeriodDaily}}},
+			LimitState: datatypes.NewJSONType(models.ChannelDisableState{Tripped: true, Reason: "old"}),
 		}, candidate)
 	})
 
@@ -158,7 +152,7 @@ func TestChannelPatchSuccess(t *testing.T) {
 			"tag":                 "",
 			"public_display_name": "",
 			"resilience":          map[string]any{},
-			"limit":               map[string]any{},
+			"disable_at":          float64(0),
 			"affinity":            map[string]any{},
 		})
 		require.NoError(t, err)
@@ -170,7 +164,7 @@ func TestChannelPatchSuccess(t *testing.T) {
 		require.Equal(t, "", assignments["tag"])
 		require.Equal(t, "", assignments["public_display_name"])
 		require.Equal(t, models.ChannelResilience{}, assignments["resilience"].(datatypes.JSONType[models.ChannelResilience]).Data())
-		require.Equal(t, models.ChannelLimit{}, assignments["limit"].(datatypes.JSONType[models.ChannelLimit]).Data())
+		require.Equal(t, int64(0), assignments["disable_at"])
 		require.Equal(t, models.ChannelAffinity{}, assignments["affinity"].(datatypes.JSONType[models.ChannelAffinity]).Data())
 
 		candidate := models.Channel{
@@ -185,10 +179,8 @@ func TestChannelPatchSuccess(t *testing.T) {
 			Resilience: datatypes.NewJSONType(models.ChannelResilience{
 				MaxRetries: channelPatchIntPointer(3),
 			}),
-			Free: true,
-			Limit: datatypes.NewJSONType(models.ChannelLimit{
-				DisableAt: 100,
-			}),
+			Free:      true,
+			DisableAt: 100,
 		}
 		require.NoError(t, patch.Apply(&candidate))
 		require.False(t, candidate.Free)
@@ -197,7 +189,7 @@ func TestChannelPatchSuccess(t *testing.T) {
 		require.Empty(t, candidate.Tag)
 		require.Empty(t, candidate.PublicDisplayName)
 		require.Equal(t, models.ChannelResilience{}, candidate.Resilience.Data())
-		require.Equal(t, models.ChannelLimit{}, candidate.Limit.Data())
+		require.Zero(t, candidate.DisableAt)
 		require.Equal(t, models.ChannelAffinity{}, candidate.Affinity.Data())
 	})
 
@@ -334,7 +326,7 @@ func TestChannelPatchFailure(t *testing.T) {
 			{name: "number boolean", field: "free", value: float64(0)},
 			{name: "string ratio", field: "price_ratio", value: "1"},
 			{name: "nil object", field: "resilience", value: nil},
-			{name: "unencodable object", field: "limit", value: make(chan int)},
+			{name: "unencodable object", field: "quotas", value: make(chan int)},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -355,7 +347,7 @@ func TestChannelPatchFailure(t *testing.T) {
 			{name: "public display name", field: "public_display_name", value: "bad\nname"},
 			{name: "resilience", field: "resilience", value: map[string]any{"max_retries": float64(-1)}},
 			{name: "price ratio", field: "price_ratio", value: float64(-0.1)},
-			{name: "limit", field: "limit", value: map[string]any{"rules": []any{map[string]any{"metric": "tokens", "window": "daily"}}}},
+			{name: "invalid quota metric", field: "quotas", value: []any{map[string]any{"metric": "unknown", "period": map[string]any{"kind": "daily"}}}},
 			{name: "affinity", field: "affinity", value: map[string]any{"ttl_sec": float64(86401)}},
 		}
 		for _, tt := range tests {
@@ -376,11 +368,7 @@ func TestChannelPatchFailure(t *testing.T) {
 			{name: "resilience", field: "resilience", value: map[string]any{"max_retry": float64(1)}},
 			{name: "affinity", field: "affinity", value: map[string]any{"ttl_seconds": float64(60)}},
 			{name: "limit", field: "limit", value: map[string]any{"rule": []any{}}},
-			{name: "limit rule", field: "limit", value: map[string]any{
-				"rules": []any{map[string]any{
-					"metric": "calls", "window": "daily", "threshold": float64(1), "threshhold": float64(2),
-				}},
-			}},
+			{name: "quota rule", field: "quotas", value: []any{map[string]any{"metric": "calls", "limit": 2, "period": map[string]any{"kind": "daily"}, "id": 1}}},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -399,12 +387,8 @@ func TestChannelPatchFailure(t *testing.T) {
 			value any
 		}{
 			{name: "scalar weight", field: "weight", value: float64(1 << 53)},
-			{name: "limit cutoff", field: "limit", value: map[string]any{"disable_at": float64(1 << 53)}},
-			{name: "limit threshold", field: "limit", value: map[string]any{
-				"rules": []any{map[string]any{
-					"metric": "calls", "window": "daily", "threshold": float64(1 << 53),
-				}},
-			}},
+			{name: "cutoff", field: "disable_at", value: float64(1 << 53)},
+			{name: "quota limit", field: "quotas", value: []any{map[string]any{"metric": "calls", "limit": float64(1 << 53), "period": map[string]any{"kind": "daily"}}}},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -474,7 +458,7 @@ func TestChannelPatchBoundary(t *testing.T) {
 			}},
 			{name: "invalid price ratio", mutate: func(channel *models.Channel) { channel.PriceRatio = -1 }},
 			{name: "invalid limit", mutate: func(channel *models.Channel) {
-				channel.Limit = datatypes.NewJSONType(models.ChannelLimit{Rules: []models.LimitRule{{Metric: "tokens", Window: "daily"}}})
+				channel.DisableAt = -1
 			}},
 			{name: "invalid affinity", mutate: func(channel *models.Channel) {
 				channel.Affinity = datatypes.NewJSONType(models.ChannelAffinity{TTLSec: channelPatchIntPointer(86401)})
@@ -656,7 +640,6 @@ func validChannelPatchCandidate() models.Channel {
 		},
 		Resilience: datatypes.NewJSONType(models.ChannelResilience{}),
 		PriceRatio: 1,
-		Limit:      datatypes.NewJSONType(models.ChannelLimit{}),
 	}
 }
 
@@ -673,11 +656,7 @@ func newMutableChannelPatch(t *testing.T) ChannelPatch {
 		"affinity": map[string]any{
 			"ttl_sec": float64(60),
 		},
-		"limit": map[string]any{
-			"rules": []any{map[string]any{
-				"metric": "calls", "window": "daily", "threshold": float64(10),
-			}},
-		},
+		"quotas": []any{map[string]any{"metric": "calls", "limit": float64(10), "period": map[string]any{"kind": "daily"}}},
 	})
 	require.NoError(t, err)
 	return patch
@@ -688,8 +667,6 @@ func mutateChannelPatchAssignments(assignments map[string]any) {
 	*resilience.MaxRetries = 9
 	affinity := assignments["affinity"].(datatypes.JSONType[models.ChannelAffinity]).Data()
 	*affinity.TTLSec = 999
-	limit := assignments["limit"].(datatypes.JSONType[models.ChannelLimit]).Data()
-	limit.Rules[0].Metric = models.LimitMetricCost
 }
 
 func mutateAppliedChannelPatchValues(channel *models.Channel) {
@@ -697,8 +674,7 @@ func mutateAppliedChannelPatchValues(channel *models.Channel) {
 	*resilience.MaxRetries = 8
 	affinity := channel.Affinity.Data()
 	*affinity.TTLSec = 998
-	limit := channel.Limit.Data()
-	limit.Rules[0].Metric = models.LimitMetricCost
+	channel.Quotas[0].Metric = billing.MetricRawCost
 }
 
 func requireOriginalChannelPatchAssignments(t *testing.T, assignments map[string]any) {
@@ -720,10 +696,6 @@ func validateOriginalChannelPatchAssignments(assignments map[string]any) error {
 	}
 	if *affinity.TTLSec != 60 {
 		return fmt.Errorf("ttl_sec = %d, want 60", *affinity.TTLSec)
-	}
-	limit := assignments["limit"].(datatypes.JSONType[models.ChannelLimit]).Data()
-	if len(limit.Rules) != 1 || limit.Rules[0].Metric != models.LimitMetricCalls {
-		return fmt.Errorf("limit rules = %#v, want one calls rule", limit.Rules)
 	}
 	return nil
 }
@@ -748,9 +720,8 @@ func validateOriginalChannelPatchCandidate(channel models.Channel) error {
 	if *affinity.TTLSec != 60 {
 		return fmt.Errorf("ttl_sec = %d, want 60", *affinity.TTLSec)
 	}
-	limit := channel.Limit.Data()
-	if len(limit.Rules) != 1 || limit.Rules[0].Metric != models.LimitMetricCalls {
-		return fmt.Errorf("limit rules = %#v, want one calls rule", limit.Rules)
+	if len(channel.Quotas) != 1 || channel.Quotas[0].Metric != billing.MetricCalls {
+		return fmt.Errorf("quota rules = %#v, want one calls rule", channel.Quotas)
 	}
 	return nil
 }

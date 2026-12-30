@@ -45,6 +45,43 @@ func TestSlimAndDegradePreserveAutoDisableTrigger(t *testing.T) {
 	}
 }
 
+func TestBillingFieldsSurviveDegrade(t *testing.T) {
+	started := time.Unix(1700000000, 0)
+	llm := &protocol.UsageLogEntry{
+		RequestID: "model-id", StartedAt: started.Unix(), Timestamp: started.Unix() + 10, GroupID: 7, TokenID: 8, UserID: 9,
+		ProviderDispatchKnown: true, ProviderDispatched: true, OwnerType: "admin", ChannelID: 10,
+		RouteSourceAgentID: "source", ModelName: "billed-model", PriceRatio: 1.25, PromptTokens: 30, CacheReadTokens: 5,
+		FallbackChain: []models.AttemptRecord{{Seq: 1}}, TraceData: "large trace",
+	}
+	api := &protocol.APIUsageEntry{
+		RequestID: "api-id", StartedAt: started.Unix(), Timestamp: started.Unix() + 10, GroupID: 7, TokenID: 8, UserID: 9,
+		ProviderDispatchKnown: true, ProviderDispatched: true, SourceAgentID: "source", APIServiceID: 11, Trace: &protocol.APITraceEntry{},
+	}
+	for _, usage := range []protocol.ReportedUsage{{LLM: llm}, {API: api}} {
+		raw, err := json.Marshal(usage)
+		require.NoError(t, err)
+		var decoded protocol.ReportedUsage
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		applyUsageDegrade(&decoded, DegradeBillingOnly)
+		raw, err = json.Marshal(decoded)
+		require.NoError(t, err)
+		decoded = protocol.ReportedUsage{}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		if usage.LLM != nil {
+			require.Equal(t, started.Unix(), decoded.LLM.StartedAt)
+			want := *llm
+			want.FallbackChain, want.TraceData, want.Other = nil, "", decoded.LLM.Other
+			want.TraceRetentionStatus = models.TraceRetentionBillingOnly
+			require.Equal(t, &want, decoded.LLM)
+		} else {
+			require.Equal(t, started.Unix(), decoded.API.StartedAt)
+			want := *api
+			want.Trace = nil
+			require.Equal(t, &want, decoded.API)
+		}
+	}
+}
+
 func TestSlimEntry_BlanksBodyFieldsKeepsRest(t *testing.T) {
 	e := protocol.UsageLogEntry{
 		RequestID:        "r1",

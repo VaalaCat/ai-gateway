@@ -32,8 +32,15 @@ func projectEntry(rctx *state.RelayContext, final bool) protocol.UsageLogEntry {
 	}
 	e := projectBase(rctx)
 	projectAgentRoute(&e, rctx)
-	projectByPhase(&e, rctx)
+	projectByPhase(&e, rctx, final)
 	if final {
+		e.ProviderDispatchKnown = true
+		e.ProviderDispatched = rctx.State.Execution.LastDispatched != nil
+		if last := rctx.State.Execution.LastDispatched; last != nil {
+			e.ExecutionAgentID = &last.ExecutionAgentID
+			e.AgentRouteID = last.AgentRouteID
+			e.AgentRoutePath = string(last.AgentRoutePath)
+		}
 		projectAutoDisableTriggers(&e, rctx.State.AutoDisableTriggers)
 		attachTraceData(&e, rctx.State.Recorder)
 	}
@@ -82,11 +89,15 @@ func projectBase(rctx *state.RelayContext) protocol.UsageLogEntry {
 		InboundProtocol: string(rctx.Input.InboundProto),
 		Timestamp:       time.Now().Unix(),
 	}
+	if !rctx.Input.StartTime.IsZero() {
+		e.StartedAt = rctx.Input.StartTime.Unix()
+	}
 	if rctx.Context != nil {
 		e.ClientIP = rctx.Context.ClientIP()
 	}
 	if ui := rctx.Input.UserInfo; ui != nil {
 		e.UserID = ui.UserID
+		e.GroupID = ui.GroupID
 		e.TokenID = ui.TokenID
 		e.TokenName = ui.TokenName
 	}
@@ -100,7 +111,7 @@ func projectBase(rctx *state.RelayContext) protocol.UsageLogEntry {
 // 调用点写入的是带 model 名的完整文案（"no channel available for model gpt-4" 而非 "no channel
 // available for model"），与 HTTP body 完全一致。Sentinel error 本身不带 model 名，必须靠
 // state.StatusFromState 重建。
-func projectByPhase(e *protocol.UsageLogEntry, rctx *state.RelayContext) {
+func projectByPhase(e *protocol.UsageLogEntry, rctx *state.RelayContext, final bool) {
 	switch rctx.State.FailPhase {
 	case state.PhaseCtxBuild:
 		e.Status = 0
@@ -125,7 +136,7 @@ func projectByPhase(e *protocol.UsageLogEntry, rctx *state.RelayContext) {
 			e.ErrorMessage = state.UserFacingErrorMessage(rctx)
 		}
 	case state.PhaseExecute, state.PhaseNone:
-		projectExecution(e, rctx)
+		projectExecution(e, rctx, final)
 	}
 }
 
@@ -134,10 +145,14 @@ func projectByPhase(e *protocol.UsageLogEntry, rctx *state.RelayContext) {
 //
 // 纯投影：不含 affinity 记录。affinity 是 publish 专属副作用，由 Publisher.recordAffinity
 // 在 Publish 内 ProjectUsageEntry 之后单独执行（顺序保持不变）。
-func projectExecution(e *protocol.UsageLogEntry, rctx *state.RelayContext) {
+func projectExecution(e *protocol.UsageLogEntry, rctx *state.RelayContext, final bool) {
 	exec := rctx.State.Execution
 	u := exec.Used
 	out := exec.Outcome
+	last := exec.LastDispatched
+	if final && last != nil {
+		u, out = last.Attempt, last.Result
+	}
 	if u.Channel == nil {
 		// 即便 channel 没敲定也得把 Status / ErrorMessage 标对。
 		if exec.Err != nil {
@@ -187,6 +202,15 @@ func projectExecution(e *protocol.UsageLogEntry, rctx *state.RelayContext) {
 	//     里没列 CacheReadTokens / CacheWriteTokens / FirstResponseMs，保持零值。
 	//   - 失败 + Written=false：final fallback 分支，三类 token 字段都不写。
 	switch {
+	case final && last != nil:
+		e.PromptTokens = out.PromptTokens
+		e.CompletionTokens = out.CompletionTokens
+		e.CacheReadTokens = out.CacheReadTokens
+		e.CacheWriteTokens = out.CacheWriteTokens
+		e.TokenSource = out.TokenSource
+		if exec.Err == nil && rctx.State.FirstResponse != nil {
+			e.FirstResponseMs = rctx.State.FirstResponse.Milliseconds()
+		}
 	case exec.Err == nil:
 		e.PromptTokens = out.PromptTokens
 		e.CompletionTokens = out.CompletionTokens

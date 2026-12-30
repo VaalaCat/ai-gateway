@@ -72,14 +72,14 @@ it("uses the UTC date as the local calendar disable boundary", () => {
   }
 });
 
-it("renders five cleanup categories and never exposes business tables", () => {
+it("renders seven cleanup categories and never exposes business tables", () => {
   renderCleanupStats([
     { database: "log", name: "request_logs", count: 9 },
     { database: "core", name: "billing_logs", count: 4 },
     { database: "core", name: "users", count: 99 },
   ]);
 
-  expect(screen.getAllByRole("button", { name: "actions.clearCategory" })).toHaveLength(5);
+  expect(screen.getAllByRole("button", { name: "actions.clearCategory" })).toHaveLength(7);
   expect(screen.queryByText("users")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /users/ })).not.toBeInTheDocument();
 });
@@ -96,9 +96,12 @@ it("expands a category into localized physical table details", async () => {
   expect(within(detail as HTMLElement).getByText("18,320")).toBeInTheDocument();
 });
 
-it("requires a date and explicit billing risk confirmation before starting", async () => {
+it.each([
+  ["billingFacts", 3, "billingFactsRisk"],
+  ["apiBillingFacts", 4, "apiBillingFactsRisk"],
+] as const)("requires a date and explicit risk confirmation for %s", async (categoryID, index, riskText) => {
   const cleanupRunner = runner({
-    categoryID: "billingFacts",
+    categoryID,
     cutoffDate: "2026-07-21",
     status: "ready",
     tables: [],
@@ -107,19 +110,56 @@ it("requires a date and explicit billing risk confirmation before starting", asy
     activeTableIndex: 0,
   });
   const view = renderCleanupStats([], cleanupRunner);
-  await userEvent.click(screen.getAllByRole("button", { name: "actions.clearCategory" })[3]);
+  await userEvent.click(screen.getAllByRole("button", { name: "actions.clearCategory" })[index]);
 
   expect(screen.getByRole("button", { name: "actions.preview" })).toBeDisabled();
   expect(screen.getByText("pickDateWithFutureDisabled")).toBeInTheDocument();
   await userEvent.click(screen.getByText("pickDateWithFutureDisabled"));
   await userEvent.click(screen.getByRole("button", { name: "actions.preview" }));
-  expect(cleanupRunner.preview).toHaveBeenCalledWith("billingFacts", "2026-07-21");
+  expect(cleanupRunner.preview).toHaveBeenCalledWith(categoryID, "2026-07-21");
 
   view.rerender(<DataCleanupStats tables={[]} runner={cleanupRunner} />);
-  expect(screen.getByText("billingFactsRisk")).toBeInTheDocument();
+  expect(screen.getByText(riskText)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "actions.confirmCleanup" })).toBeDisabled();
   await userEvent.click(screen.getByRole("checkbox", { name: "acceptBillingRisk" }));
   expect(screen.getByRole("button", { name: "actions.confirmCleanup" })).toBeEnabled();
+  await userEvent.click(screen.getByRole("button", { name: "actions.confirmCleanup" }));
+  expect(cleanupRunner.start).toHaveBeenCalledOnce();
+});
+
+it("distinguishes historical quota totals from permitted deletions", async () => {
+  const cleanupRunner = runner({
+    ...idleRun, categoryID: "historicalQuotaUsage", cutoffDate: "2026-07-21", status: "ready", totalToDelete: 2,
+    tables: [{ database: "core", table: "quota_usages", cutoff_date: "2026-07-21", total: 8, to_delete: 2, snapshot_max_key: "8:123", deleted: 0, status: "pending" }],
+  });
+  renderCleanupStats([{ database: "core", name: "quota_usages", count: 8 }], cleanupRunner);
+  await userEvent.click(screen.getAllByRole("button", { name: "actions.clearCategory" })[5]);
+  await userEvent.click(screen.getByText("pickDateWithFutureDisabled"));
+  expect(screen.getByText("quotaUsageProtection")).toBeInTheDocument();
+  expect(screen.getByText("protectedCounts")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "actions.confirmCleanup" })).toBeEnabled();
+});
+
+it.each(["actions.retry", "actions.preview"])("requires accepting API billing risk again after %s", async (action) => {
+  const readyRun: CleanupRun = {
+    ...idleRun, categoryID: "apiBillingFacts", cutoffDate: "2026-07-21", status: "ready", totalToDelete: 1,
+  };
+  const cleanupRunner = runner(readyRun);
+  const view = renderCleanupStats([], cleanupRunner);
+  await userEvent.click(screen.getAllByRole("button", { name: "actions.clearCategory" })[4]);
+  await userEvent.click(screen.getByText("pickDateWithFutureDisabled"));
+  await userEvent.click(screen.getByRole("checkbox", { name: "acceptBillingRisk" }));
+  await userEvent.click(screen.getByRole("button", { name: "actions.confirmCleanup" }));
+
+  cleanupRunner.run = { ...readyRun, status: "paused", failurePhase: "delete" };
+  view.rerender(<DataCleanupStats tables={[]} runner={cleanupRunner} />);
+  await userEvent.click(screen.getByRole("button", { name: action }));
+  cleanupRunner.run = readyRun;
+  view.rerender(<DataCleanupStats tables={[]} runner={cleanupRunner} />);
+
+  expect(screen.getByRole("checkbox", { name: "acceptBillingRisk" })).not.toBeChecked();
+  await userEvent.click(screen.getByRole("button", { name: "actions.confirmCleanup" }));
+  expect(cleanupRunner.start).toHaveBeenCalledOnce();
 });
 
 it("invalidates a ready preview when the cutoff date changes", async () => {

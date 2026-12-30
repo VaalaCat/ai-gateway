@@ -86,7 +86,8 @@ func (s *defaultSolver) Solve(rctx *state.RelayContext) error {
 		return state.ErrNoRoutableModel
 	}
 
-	budget := rctx.Agent.GetCache().Settings().RetryMaxChannels
+	store := rctx.Agent.GetCache()
+	budget := store.Settings().RetryMaxChannels
 	if budget <= 0 {
 		// ★ B-C1 行为修复：原返 state.ErrNoChannelAvailable → 404 + "no channel available for model X"。
 		//   main `for attemptsLeft > 0 { ... }` 在 attemptsLeft<=0 时整段跳过主循环 →
@@ -98,12 +99,21 @@ func (s *defaultSolver) Solve(rctx *state.RelayContext) error {
 	whitelistBlockedAny := false
 	quotaBlockedAny := false
 	byokOnlyBlockedAny := false
+	// 1. 收集通过白名单的现有候选，再为整条模型链批量取额度。
+	fctx := &FilterContext{Rctx: rctx, Store: store, StartedAt: rctx.Input.StartTime}
+	owners := modelBudgetRequest(rctx.Input.UserInfo, fctx.StartedAt).QuotaOwners()
+	type modelCandidates struct {
+		model      string
+		candidates []ScoredCandidate
+	}
+	var batches []modelCandidates
 	for _, realModel := range chain.Models {
 		if !s.allowedByWhitelist(realModel, rctx.Input.UserInfo) {
 			whitelistBlockedAny = true
 			continue
 		}
 		cands := s.Pool.Available(rctx, realModel)
+		cands = excludeExpiredChannels(cands, fctx.StartedAt)
 		if rctx.Input.InboundProto == llmkit.ProtocolGemini {
 			// 1. 原生 Gemini 只保留同协议、非 legacy 的候选。
 			kept := make([]ScoredCandidate, 0, len(cands))
@@ -117,7 +127,16 @@ func (s *defaultSolver) Solve(rctx *state.RelayContext) error {
 		if len(cands) == 0 {
 			continue
 		}
-		fctx := &FilterContext{Rctx: rctx, RealModel: realModel}
+		owners = appendCandidateBudgetOwners(owners, cands, rctx.Input.UserInfo)
+		batches = append(batches, modelCandidates{realModel, cands})
+	}
+	if reader, ok := store.(app.BudgetReader); ok && len(batches) != 0 && len(owners) != 0 {
+		fctx.Budget = reader.GetBudget(fctx.requestContext(), owners, fctx.StartedAt)
+	}
+	// 2. 复用本次取数结果，按模型链组装尝试计划。
+	for _, batch := range batches {
+		realModel, cands := batch.model, batch.candidates
+		fctx.RealModel = realModel
 		var dropCode DropCode
 		cands, dropCode = runFilters(fctx, cands, s.Filters)
 		if dropCode == DropInsufficientQuota {

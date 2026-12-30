@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import { MoreHorizontal, Plus, ChevronRight, Settings2, Loader2, Download, Upload } from "lucide-react";
 
 import { DataTable } from "@/components/data-table/data-table";
+import { QuotaEditor } from "@/components/billing/quota-editor";
+import { useAuth } from "@/lib/auth";
 import { DataTableColumnHeader } from "@/components/data-table/column-header";
 import { FilterableToolbar } from "@/components/data-table/filterable-toolbar";
 import { createSelectionColumn } from "@/components/data-table/selection-column";
@@ -48,10 +50,11 @@ export default function ChannelsPage() {
   const tc = useTranslations("common");
   const tt = useTranslations("channelTransfer");
   const router = useRouter();
+  const {isAdmin} = useAuth();
 
   const [page, pageSize, setPagination] = usePaginationState(PAGE_SIZES.DEFAULT);
 
-  const { data: channelTypesData = [] } = useChannelTypes();
+  const { data: channelTypesData = [] } = useChannelTypes({enabled:isAdmin});
   const channelTypes = channelTypesData;
 
   const formatTypeName = (name: string, i18nKey: string) => {
@@ -99,9 +102,9 @@ export default function ChannelsPage() {
     ...(filterValues.search ? { search: String(filterValues.search) } : {}),
     ...(filterValues.type ? { type: String(filterValues.type) } : {}),
     ...(filterValues.status ? { status: String(filterValues.status) } : {}),
-  });
+  }, {enabled:isAdmin});
 
-  const channels = data?.data ?? [];
+  const channels = isAdmin ? data?.data ?? [] : [];
   const total = data?.total ?? 0;
   const pageCount = Math.ceil(total / pageSize) || 1;
   const selectedIds = Object.entries(rowSelection)
@@ -216,6 +219,7 @@ export default function ChannelsPage() {
 
     return (
       <div className="space-y-4">
+        {isAdmin && <QuotaEditor key={channel.id} ownerType="channel" ownerId={channel.id}/>}
         {/* Endpoint Details */}
         {!channel.use_legacy_adaptor && (
           <div>
@@ -560,6 +564,7 @@ export default function ChannelsPage() {
         onRowSelectionChange={setRowSelection}
         getRowId={(row) => String(row.id)}
         renderExpandedRow={renderExpandedRow}
+        expandedRowWidth="viewport"
         toolbar={
           <div className="flex flex-col gap-2">
             <FilterableToolbar

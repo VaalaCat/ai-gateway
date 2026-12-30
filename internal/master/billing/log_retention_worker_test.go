@@ -31,6 +31,22 @@ func TestBillingLogRetentionKeepsExactCutoff(t *testing.T) {
 	require.True(t, db.Migrator().HasIndex(&models.BillingLog{}, "idx_billing_logs_created_id"))
 }
 
+func TestAPIBillingLogRetentionUsesWriteTime(t *testing.T) {
+	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
+	db := openRetentionDB(t)
+	apiBillingLogs := []models.APIBillingLog{
+		{RequestID: "old", StartedAt: now.Add(-96 * time.Hour).Unix(), CreatedAt: now.Add(-73 * time.Hour).Unix()},
+		{RequestID: "boundary", StartedAt: now.Add(-96 * time.Hour).Unix(), CreatedAt: now.Add(-72 * time.Hour).Unix()},
+		{RequestID: "late report", StartedAt: now.Add(-96 * time.Hour).Unix(), CreatedAt: now.Add(-time.Hour).Unix()},
+	}
+	require.NoError(t, db.Create(&apiBillingLogs).Error)
+	worker := newRetentionWorkerForTest(db, now, consts.MinimumBillingLogRetentionDays, 1)
+	require.NoError(t, worker.RunOnce(t.Context()))
+	var ids []string
+	require.NoError(t, db.Model(&models.APIBillingLog{}).Order("request_id").Pluck("request_id", &ids).Error)
+	require.Equal(t, []string{"boundary", "late report"}, ids)
+}
+
 func TestBillingLogRetentionBackdatedInsertBeforeCursorWaitsForNextRun(t *testing.T) {
 	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
 	cutoff := now.Add(-5 * 24 * time.Hour)
@@ -278,7 +294,7 @@ func openRetentionDB(t *testing.T) *gorm.DB {
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&models.BillingLog{}, &models.Setting{}))
+	require.NoError(t, db.AutoMigrate(&models.BillingLog{}, &models.Setting{}, &models.APIBillingLog{}))
 	return db
 }
 

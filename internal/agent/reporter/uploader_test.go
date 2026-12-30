@@ -413,6 +413,68 @@ func TestUsageUploadSlowAck(t *testing.T) {
 	}
 }
 
+func TestOfflineAPIUsageDeferred(t *testing.T) {
+	// 1. 模拟 Master 用量端点，第一次上传不返回 API 用量确认数。
+	var supportsAPI atomic.Bool
+	var attempts int
+	reports := make(chan protocol.UsageReport, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var report protocol.UsageReport
+		decodeMaybeGzip(t, r, &report)
+		reports <- report
+		attempts++
+		if attempts == 1 {
+			_, _ = io.WriteString(w, `{"accepted":1}`)
+			return
+		}
+		writeAcceptedReport(w, report)
+	}))
+	t.Cleanup(srv.Close)
+	stream := openTestUsageStream(t, zap.NewNop())
+	u := testUploader(t, UploaderConfig{
+		Stream:                  stream,
+		MasterURL:               srv.URL,
+		SupportsGenericAPIUsage: supportsAPI.Load,
+	})
+	ctx := t.Context()
+	usage := apiUsage("offline-api")
+	require.NoError(t, stream.Publish(ctx, usage))
+
+	// 2. 无当前会话能力时不发送也不确认，连上后缺少 API 确认数也继续排队。
+	for _, tc := range []struct {
+		name     string
+		supports bool
+		pending  uint64
+	}{
+		{name: "disconnected", pending: 1},
+		{name: "reconnected without API acknowledgement", supports: true, pending: 1},
+		{name: "reconnected with API acknowledgement", supports: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			supportsAPI.Store(tc.supports)
+			batch, err := stream.Fetch(ctx)
+			require.NoError(t, err)
+			require.Len(t, batch, 1)
+			require.Equal(t, usage.QueueID(), batch[0].Usage.QueueID())
+			u.uploadDeliveries(ctx, batch)
+			if tc.supports {
+				require.Len(t, reports, 1)
+				report := <-reports
+				require.Len(t, report.APIRequests, 1)
+				require.Equal(t, "offline-api", report.APIRequests[0].RequestID)
+			} else {
+				require.Empty(t, reports)
+			}
+			waitUsageStreamMsgs(t, stream, tc.pending)
+			if tc.pending > 0 {
+				affected, err := stream.QueueOp(ctx, "retry_now", QueueOpTargets{QueueIDs: []string{usage.QueueID()}}, 0)
+				require.NoError(t, err)
+				require.Equal(t, 1, affected)
+			}
+		})
+	}
+}
+
 func TestUploaderKeepsAPIQueuedForLegacyMasterWhileDeliveringLLM(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {

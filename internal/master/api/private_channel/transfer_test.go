@@ -65,7 +65,7 @@ func TestPrivateChannelTransferMapping(t *testing.T) {
 func TestPrivateChannelImportHTTP(t *testing.T) {
 	t.Run("commit accepts admin file and creates owned BYOK channel", func(t *testing.T) {
 		h, ctx, db := newHandlerTestCtx(t)
-		body := `{"schema_version":1,"kind":"admin_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"from-admin","status":1,"type":1,"key":"sk-shared","base_url":"https://api.openai.com","models":["gpt-4o"],"model_mapping":{"gpt-4o":"gpt-4o"},"weight":2,"proxy_url":"http://admin-proxy","header_override":"{\"x\":\"y\"}","disable_keepalive":true,"resilience":{"max_retries":2},"price_ratio":2,"free":true,"limit":{"disable_at":1,"rules":[]},"affinity":{}}]}`
+		body := `{"schema_version":1,"kind":"admin_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"from-admin","status":1,"type":1,"key":"sk-shared","base_url":"https://api.openai.com","models":["gpt-4o"],"model_mapping":{"gpt-4o":"gpt-4o"},"weight":2,"proxy_url":"http://admin-proxy","header_override":"{\"x\":\"y\"}","disable_keepalive":true,"resilience":{"max_retries":2},"price_ratio":2,"free":true,"disable_at":1,"quotas":[{"metric":"calls","limit":20,"period":{"kind":"daily"}}],"affinity":{}}]}`
 		status, response := runPrivateChannelImport(t, h, ctx.App, ctx.UserInfo, false, body)
 		if status != http.StatusCreated {
 			t.Fatalf("status = %d, body = %s", status, response)

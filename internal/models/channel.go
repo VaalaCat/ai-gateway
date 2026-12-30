@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	newAPIConstant "github.com/QuantumNous/new-api/constant"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"gorm.io/datatypes"
 )
 
@@ -85,11 +86,14 @@ type Channel struct {
 	// 与 PriceRatio 正交(不复用 ratio=0,因 0 会被归一到原价 1.0)。
 	Free bool `gorm:"default:false" json:"free"`
 
-	// Limit 是该 channel 的用量/时间限额配置,空 = 不启用自动禁用。
-	Limit datatypes.JSONType[ChannelLimit] `gorm:"type:text" json:"limit"`
+	// DisableAt 是公共渠道的请求截止秒，零表示不限制。
+	DisableAt int64 `gorm:"not null;default:0" json:"disable_at"`
+	// Quotas 是管理端读取的规则；实际配置保存在 quotas 表。
+	Quotas []billing.QuotaSpec `gorm:"-" json:"quotas,omitempty"`
 
-	// LimitState 是限额评估器写入的运行态(为何被自动禁/能否自动恢复),API 只读不写。
-	LimitState datatypes.JSONType[ChannelDisableState] `gorm:"type:text" json:"limit_state"`
+	// Limit 和 LimitState 只供旧库拆分和一次性迁移读取。
+	Limit      datatypes.JSONType[ChannelLimit]        `gorm:"type:text;->" json:"-"`
+	LimitState datatypes.JSONType[ChannelDisableState] `gorm:"type:text;->" json:"-"`
 }
 
 // GetBaseURL returns the channel's base URL, falling back to the default

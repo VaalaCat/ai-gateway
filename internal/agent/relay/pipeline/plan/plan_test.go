@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
@@ -43,7 +44,7 @@ func newQuotaPlannerRctx(free bool, quota, reserve int64, model string, retryMax
 			BYOKBillingMode:  consts.BYOKBillingModeServiceFee,
 		},
 		modelConfigs: map[string]*models.ModelConfig{model: {InputPrice: 0.001}},
-		users:        map[uint]*protocol.SyncedUser{7: {ID: 7, Quota: quota}},
+		budget:       protocol.BudgetData{Owners: []billing.QuotaOwner{{OwnerType: billing.OwnerUser, OwnerID: 7}}, Sources: []billing.FundingSource{walletTestSource(7, quota)}},
 	}
 	return withRequest(newTestRelayContext(cache, model, &app.UserInfo{UserID: 7}, 0))
 }

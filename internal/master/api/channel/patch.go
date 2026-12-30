@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"gorm.io/datatypes"
@@ -18,6 +20,7 @@ type ChannelPatch struct {
 	assignments  map[string]any
 	applyFns     []func(*models.Channel)
 	revisionBump bool
+	quotas       []billing.QuotaSpec
 }
 
 type channelPatchField struct {
@@ -128,8 +131,8 @@ var channelPatchFieldRegistry = map[string]channelPatchField{
 	"free": buildChannelPatchField(decodeChannelPatchBool, func(channel *models.Channel, value bool) {
 		channel.Free = value
 	}),
-	"limit": buildChannelPatchField(decodeChannelPatchLimit, func(channel *models.Channel, value datatypes.JSONType[models.ChannelLimit]) {
-		channel.Limit = value
+	"disable_at": buildChannelPatchField(decodeChannelPatchDisableAt, func(channel *models.Channel, value int64) {
+		channel.DisableAt = value
 	}),
 	"affinity": buildChannelPatchField(decodeChannelPatchAffinity, func(channel *models.Channel, value datatypes.JSONType[models.ChannelAffinity]) {
 		channel.Affinity = value
@@ -148,6 +151,19 @@ func ParseChannelPatch(fields map[string]any) (ChannelPatch, error) {
 	sort.Strings(fieldNames)
 	for _, name := range fieldNames {
 		rawValue := fields[name]
+		if name == "quotas" {
+			value, err := decodeChannelPatchJSON(rawValue, func(value []billing.QuotaSpec) error {
+				if value == nil {
+					return fmt.Errorf("must be an array")
+				}
+				return validateChannelBudget(0, value)
+			})
+			if err != nil {
+				return ChannelPatch{}, fmt.Errorf("invalid channel field %q: %w", name, err)
+			}
+			patch.quotas = value.Data()
+			continue
+		}
 		if _, readOnly := readOnlyChannelPatchFields[name]; readOnly {
 			return ChannelPatch{}, fmt.Errorf("channel field %q is read-only", name)
 		}
@@ -186,6 +202,9 @@ func (patch ChannelPatch) Apply(channel *models.Channel) error {
 	for _, apply := range patch.applyFns {
 		apply(&candidate)
 	}
+	if patch.quotas != nil {
+		candidate.Quotas = slices.Clone(patch.quotas)
+	}
 	if patch.revisionBump {
 		candidate.AutoBanRevision++
 	}
@@ -205,7 +224,7 @@ func (patch ChannelPatch) Assignments() map[string]any {
 }
 
 func (patch ChannelPatch) Empty() bool {
-	return len(patch.assignments) == 0
+	return len(patch.assignments) == 0 && patch.quotas == nil
 }
 
 func validateFinalChannel(channel *models.Channel) error {
@@ -234,7 +253,7 @@ func validateFinalChannel(channel *models.Channel) error {
 	if err := validatePriceRatio(channel.PriceRatio); err != nil {
 		return err
 	}
-	if err := channel.Limit.Data().Validate(); err != nil {
+	if err := validateChannelBudget(channel.DisableAt, channel.Quotas); err != nil {
 		return err
 	}
 	if err := channel.Affinity.Data().Validate(); err != nil {
@@ -265,12 +284,6 @@ func cloneChannelPatchValue(value any) any {
 		data.Enabled = cloneChannelPatchPointer(data.Enabled)
 		data.TTLSec = cloneChannelPatchPointer(data.TTLSec)
 		return datatypes.NewJSONType(data)
-	case datatypes.JSONType[models.ChannelLimit]:
-		data := value.Data()
-		if data.Rules != nil {
-			data.Rules = append(make([]models.LimitRule, 0, len(data.Rules)), data.Rules...)
-		}
-		return datatypes.NewJSONType(data)
 	default:
 		return value
 	}
@@ -298,12 +311,10 @@ func buildChannelPatchField[T any](decode func(any) (T, error), apply func(*mode
 func buildStatusChannelPatchField() channelPatchField {
 	field := buildChannelPatchField(decodeChannelPatchStatus, func(channel *models.Channel, value int) {
 		channel.Status = value
-		channel.LimitState = datatypes.NewJSONType(models.ChannelDisableState{})
 		channel.AutoBanState = datatypes.NewJSONType(models.ChannelDisableState{})
 	})
 	field.Assignments = func(assignments map[string]any, value any) {
 		assignments["status"] = value
-		assignments["limit_state"] = datatypes.NewJSONType(models.ChannelDisableState{})
 		assignments["auto_ban_state"] = datatypes.NewJSONType(models.ChannelDisableState{})
 	}
 	field.Lifecycle = true
@@ -571,10 +582,12 @@ func decodeChannelPatchResilience(rawValue any) (datatypes.JSONType[models.Chann
 	})
 }
 
-func decodeChannelPatchLimit(rawValue any) (datatypes.JSONType[models.ChannelLimit], error) {
-	return decodeChannelPatchJSON(rawValue, func(value models.ChannelLimit) error {
-		return value.Validate()
-	})
+func decodeChannelPatchDisableAt(rawValue any) (int64, error) {
+	value, err := decodeChannelPatchInt(rawValue)
+	if err != nil {
+		return 0, err
+	}
+	return int64(value), validateChannelBudget(int64(value), nil)
 }
 
 func decodeChannelPatchAffinity(rawValue any) (datatypes.JSONType[models.ChannelAffinity], error) {

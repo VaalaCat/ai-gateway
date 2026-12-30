@@ -427,8 +427,7 @@ test("wires duration hints to second and millisecond fields", () => {
   assert.match(agentsPageSource, /<NumberUnitInput[\s\S]*?value=\{enrollTTL\}[\s\S]*?humanReadable=\{humanizeNumberUnit\(enrollTTL, "seconds"\)\}/);
 });
 
-test("uses the shared signed quota formatter for user quota adjustments", () => {
-  assert.match(usersPageSource, /const quotaDeltaMoney\s*=\s*humanizeNumberUnit\(quotaDelta, "quota"\)/);
+test("uses the shared money cell for user wallet balances", () => {
   assert.match(usersPageSource, /<MoneyCell quota=\{row\.original\.quota\}/);
   assert.match(usersPageSource, /<MoneyCell quota=\{row\.original\.used_quota\}/);
   assert.doesNotMatch(usersPageSource, /\/\s*100000/);

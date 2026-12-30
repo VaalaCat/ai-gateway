@@ -155,6 +155,8 @@ func TestDashboardKpisUserScopesLogFactsAndReturnsCoreQuota(t *testing.T) {
 	q, db := setupBillingStatsQuery(t)
 	start := time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC).Unix()
 	require.NoError(t, db.Create(&models.User{ID: 7, Username: "seven", Quota: 1000, UsedQuota: 250}).Error)
+	_, err := NewAdminMutation(NewContext(&testApp{db: db})).Billing().EnsureWallet(7, 1250, 250)
+	require.NoError(t, err)
 	for _, row := range []models.BillingHourlyBucket{
 		{Date: "2026-07-23", Hour: 10, UserID: 7, TokenID: 1, ChannelID: 1, ModelName: "wanted", RequestCount: 3, PromptTokens: 30, TotalCost: 70},
 		{Date: "2026-07-23", Hour: 10, UserID: 8, TokenID: 2, ChannelID: 1, ModelName: "wanted", RequestCount: 9, PromptTokens: 90, TotalCost: 900},

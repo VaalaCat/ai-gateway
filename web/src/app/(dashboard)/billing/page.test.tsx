@@ -5,6 +5,12 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 import BillingPage from "./page";
 
+vi.mock("@/components/billing/account-panel", () => ({
+  BillingAccountView: () => <div>Account content</div>,
+  BillingHistoryView: () => <div>History content</div>,
+  BillingShopView: () => <div>Shop content</div>,
+}));
+
 const state = vi.hoisted(() => ({
   query: "token_id=11&model=gpt-5",
   replace: vi.fn(),
@@ -163,6 +169,19 @@ it("preserves an explicit single-day range in billing insights", () => {
   expect(state.insights.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({ from: 1_700_000_000, to: 1_700_086_399 }),
   );
+});
+
+it("keeps a single billing title above the main tabs across all views", () => {
+  const { rerender } = render(<BillingPage />);
+  const heading = screen.getByRole("heading", { level: 1, name: "title" });
+  const tabs = screen.getByRole("tablist", { name: "title" });
+  for (const query of ["view=package-history", "tab=account", "tab=shop", ""]) {
+    state.query = query;
+    rerender(<BillingPage />);
+    expect(screen.getByRole("heading", { level: 1, name: "title" })).toBe(heading);
+    expect(screen.getByRole("tablist", { name: "title" })).toBe(tabs);
+    expect(heading.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
 });
 
 it("renders the billing trend model filter at the compact toolbar height", () => {

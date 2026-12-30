@@ -110,8 +110,11 @@ type Server struct {
 	clientMu sync.RWMutex
 	client   *ws.Client
 
-	agentAuthCacheMu sync.RWMutex
-	agentAuthCache   *agentauthcache.Cache
+	agentAuthCacheMu             sync.RWMutex
+	agentAuthCache               *agentauthcache.Cache
+	genericAPIUsageUploadSession *cache.ControlSession
+	genericAPIUsageConfirmedFor  genericAPIUsageEnrollment
+	apiPermissionEnrollment      genericAPIUsageEnrollment
 
 	TunnelManager       *agenttunnel.Manager
 	DirectTunnelIngress *agenttunnel.DirectTunnelIngress
@@ -593,9 +596,9 @@ func (s *Server) registerGenericAPIRoutes(router *gin.Engine) {
 	generic.Use(
 		ginutil.RecordRequestStart(),
 		genericapi.RequestIDMiddleware(),
-		auth.TokenAuthWithFailureWriter(s.Store, genericapi.WriteTokenAuthFailure),
 	)
 	genericapi.RegisterRoutes(generic, genericapi.NewHandler(genericapi.HandlerOptions{
+		AuthStore:             s.Store,
 		Finder:                genericapi.NewServiceFinder(s.Store.APIIndex),
 		Permission:            genericapi.NewPermissionGate(s.Store, s.Store, s.Store.APIIndex),
 		Quota:                 genericapi.NewQuotaGate(s.Store, s.Store),
@@ -627,16 +630,53 @@ func (r serverAPIUsageReporter) EnqueueAPI(entry protocol.APIUsageEntry) error {
 
 type serverGenericAPIUsageSupport struct{ server *Server }
 
+// SupportsGenericAPIUsage 本地通用 API 入口是否接收用量？
 func (support serverGenericAPIUsageSupport) SupportsGenericAPIUsage() bool {
-	return support.server != nil && support.server.masterSupportsGenericAPIUsage() &&
-		support.server.Reporter != nil && support.server.Reporter.AcceptsAPIUsage()
+	// 1. 按登记能力和本地 Reporter 状态检查入口。
+	return support.server.canAcceptGenericAPIUsage()
 }
 
+type genericAPIUsageEnrollment struct {
+	masterURL string
+	agentID   string
+}
+
+// getGenericAPIUsageEnrollment 读取当前 Master 地址和 Agent 登记 ID。
+func (s *Server) getGenericAPIUsageEnrollment() genericAPIUsageEnrollment {
+	// 1. 读取 Server 当前使用的登记身份。
+	if s.Cfg == nil || s.Cfg.Agent.MasterURL == "" || s.Creds == nil || s.Creds.AgentID == "" {
+		return genericAPIUsageEnrollment{}
+	}
+	return genericAPIUsageEnrollment{masterURL: s.Cfg.Agent.MasterURL, agentID: s.Creds.AgentID}
+}
+
+// canAcceptGenericAPIUsage 当前登记确认支持，且 Reporter 仍接收本地用量吗？
+func (s *Server) canAcceptGenericAPIUsage() bool {
+	// 1. 读取本地 Reporter 是否还在接收用量。
+	if s == nil || !s.Reporter.AcceptsAPIUsage() {
+		return false
+	}
+	// 2. 核对支持通用 API 用量的登记身份。
+	s.agentAuthCacheMu.RLock()
+	defer s.agentAuthCacheMu.RUnlock()
+	return s.genericAPIUsageConfirmedFor != (genericAPIUsageEnrollment{}) &&
+		s.genericAPIUsageConfirmedFor == s.getGenericAPIUsageEnrollment()
+}
+
+// masterSupportsGenericAPIUsage 当前控制会话的 Master 是否支持上传通用 API 用量？
 func (s *Server) masterSupportsGenericAPIUsage() bool {
+	// 1. 读取当前会话的 bootstrap 能力。
 	if s == nil {
 		return false
 	}
-	return slices.Contains(s.currentTunnelBootstrap().Capabilities, protocol.MasterCapabilityGenericAPIUsageV1)
+	s.agentAuthCacheMu.RLock()
+	defer s.agentAuthCacheMu.RUnlock()
+	if s.agentAuthCache == nil || s.genericAPIUsageUploadSession == nil ||
+		s.genericAPIUsageUploadSession != s.Syncer.CurrentControlSession() ||
+		s.genericAPIUsageConfirmedFor != s.getGenericAPIUsageEnrollment() {
+		return false
+	}
+	return s.agentAuthCache.Bootstrap().MasterInstanceID != ""
 }
 
 type genericAPIRuntime struct {
@@ -1435,9 +1475,10 @@ func (s *Server) startAgentAuthSession(
 	sessions ...*cache.ControlSession,
 ) (*agentauthcache.Cache, error) {
 	controlSession := firstControlSession(s.Syncer, sessions)
-	if controlSession == nil {
+	if controlSession == nil || s.Syncer.CurrentControlSession() != controlSession {
 		return nil, cache.ErrControlSessionChanged
 	}
+	enrollment := s.getGenericAPIUsageEnrollment()
 	authCache := agentauthcache.NewCache(client, agentauthcache.CacheOptions{})
 	if previous := s.replaceAgentAuthCache(authCache); previous != nil {
 		previous.Close()
@@ -1460,7 +1501,7 @@ func (s *Server) startAgentAuthSession(
 		s.stopAgentAuthSession(authCache)
 		return nil, err
 	}
-	if !s.beginDirectAddressSessionForAuthCache(authCache) {
+	if !s.applyAuthBootstrapForSession(authCache, controlSession, enrollment) {
 		s.stopAgentAuthSession(authCache)
 		return nil, errors.New("activate direct address session")
 	}
@@ -1501,14 +1542,22 @@ func (s *Server) stopAgentAuthSession(authCache *agentauthcache.Cache) {
 	<-authCache.Done()
 }
 
+// replaceAgentAuthCache 交接控制会话的认证缓存，清除上一会话的 Agent 能力。
 func (s *Server) replaceAgentAuthCache(next *agentauthcache.Cache) *agentauthcache.Cache {
+	// 1. 清除上一会话的上传能力和其他登记身份的用量能力。
 	s.agentAuthCacheMu.Lock()
+	defer s.agentAuthCacheMu.Unlock()
+	s.genericAPIUsageUploadSession = nil
+	if s.genericAPIUsageConfirmedFor != s.getGenericAPIUsageEnrollment() {
+		s.genericAPIUsageConfirmedFor = genericAPIUsageEnrollment{}
+	}
+
+	// 2. 清除上一会话的 Agent 能力并安装新认证缓存。
 	previous := s.agentAuthCache
 	if s.Store != nil {
 		s.Store.ClearAgentCapabilities()
 	}
 	s.agentAuthCache = next
-	s.agentAuthCacheMu.Unlock()
 	return previous
 }
 
@@ -1519,6 +1568,7 @@ func (s *Server) clearAgentAuthCache(expected *agentauthcache.Cache) bool {
 		return false
 	}
 	s.agentAuthCache = nil
+	s.genericAPIUsageUploadSession = nil
 	if s.Store != nil {
 		s.Store.ClearAgentCapabilities()
 	}
@@ -1545,15 +1595,36 @@ func (s *Server) setAgentCapabilitiesForAuthCache(
 	return true
 }
 
-func (s *Server) beginDirectAddressSessionForAuthCache(expected *agentauthcache.Cache) bool {
+// applyAuthBootstrapForSession 应用当前控制会话的 bootstrap，登记用量能力和直连地址会话。
+func (s *Server) applyAuthBootstrapForSession(
+	expected *agentauthcache.Cache,
+	controlSession *cache.ControlSession,
+	enrollment genericAPIUsageEnrollment,
+) bool {
+	// 1. 核对登记身份、认证缓存和控制会话，读取已通过验证的 bootstrap。
 	s.agentAuthCacheMu.Lock()
 	defer s.agentAuthCacheMu.Unlock()
-	if s.agentAuthCache != expected || s.Store == nil {
+	if s.agentAuthCache != expected || s.Syncer.CurrentControlSession() != controlSession ||
+		s.getGenericAPIUsageEnrollment() != enrollment || s.Store == nil {
 		return false
 	}
-	masterInstanceID := strings.TrimSpace(expected.Bootstrap().MasterInstanceID)
+	bootstrap := expected.Bootstrap()
+	masterInstanceID := strings.TrimSpace(bootstrap.MasterInstanceID)
 	if masterInstanceID == "" {
 		return false
+	}
+	if s.apiPermissionEnrollment != enrollment {
+		if s.apiPermissionEnrollment != (genericAPIUsageEnrollment{}) && !s.Syncer.ResetAPIPermissionsForSession(controlSession) {
+			return false
+		}
+		s.apiPermissionEnrollment = enrollment
+	}
+	// 2. 记录支持通用 API 用量的登记身份，并初始化直连地址会话。
+	s.genericAPIUsageConfirmedFor = genericAPIUsageEnrollment{}
+	s.genericAPIUsageUploadSession = nil
+	if enrollment != (genericAPIUsageEnrollment{}) && slices.Contains(bootstrap.Capabilities, protocol.MasterCapabilityGenericAPIUsageV1) {
+		s.genericAPIUsageConfirmedFor = enrollment
+		s.genericAPIUsageUploadSession = controlSession
 	}
 	s.Store.BeginDirectAddressSession(masterInstanceID)
 	return true

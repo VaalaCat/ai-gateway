@@ -27,6 +27,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/pkg/agentproxy"
 	appkg "github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	attemptwire "github.com/VaalaCat/ai-gateway/internal/pkg/attemptproxy"
+	"github.com/VaalaCat/ai-gateway/internal/pkg/eventbus"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/ginutil"
 	pkgmetrics "github.com/VaalaCat/ai-gateway/internal/pkg/metrics"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
@@ -262,7 +263,9 @@ type orderedAgentControlClient struct {
 	inlineHandlers        map[string]appkg.NotificationHandler
 	capabilityOnRegister  json.RawMessage
 	fullSyncAgentItems    json.RawMessage
+	bootstrap             func(context.Context) (json.RawMessage, error)
 	bootstrapCapabilities []string
+	bootstrapMasterID     string
 	notifyErr             error
 	onNotify              func()
 }
@@ -274,12 +277,19 @@ func newOrderedAgentControlClient() *orderedAgentControlClient {
 	}
 }
 
-func (c *orderedAgentControlClient) Call(_ context.Context, method string, params any) (json.RawMessage, error) {
+func (c *orderedAgentControlClient) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	c.recordMethod(method)
 	switch method {
 	case consts.RPCAgentAuthBootstrap:
+		if c.bootstrap != nil {
+			return c.bootstrap(ctx)
+		}
+		masterID := c.bootstrapMasterID
+		if masterID == "" {
+			masterID = "master-a"
+		}
 		return marshalServerTest(protocol.AuthBootstrapResponse{
-			MasterInstanceID: "master-a",
+			MasterInstanceID: masterID,
 			Capabilities:     c.bootstrapCapabilities,
 			SigningKeys: []pkgagentauth.PublicKey{{
 				KeyID:     "key-a",
@@ -305,7 +315,7 @@ func TestGenericAPIUsageCapabilityFollowsCurrentAuthBootstrapSession(t *testing.
 	store := agentcache.NewStore(nil, config.AgentCacheConfig{})
 	t.Cleanup(store.Close)
 	server := &Server{
-		Cfg: &config.AgentRuntimeConfig{Agent: config.AgentConfig{Listen: ":0"}}, Logger: zap.NewNop(),
+		Cfg: &config.AgentRuntimeConfig{Agent: config.AgentConfig{MasterURL: "http://127.0.0.1:1"}}, Logger: zap.NewNop(),
 		Creds: &enrollment.Credentials{AgentID: "agent-a", Secret: "secret-a"}, Store: store,
 	}
 
@@ -324,6 +334,153 @@ func TestGenericAPIUsageCapabilityFollowsCurrentAuthBootstrapSession(t *testing.
 	require.True(t, server.masterSupportsGenericAPIUsage())
 	server.stopAgentAuthSession(currentCache)
 	require.False(t, server.masterSupportsGenericAPIUsage())
+}
+
+func TestGenericAPIUsageAdmissionAcrossDisconnect(t *testing.T) {
+	// 1. 装配真实 Server 用量入口和文件队列，只替换 Master 的控制 RPC。
+	ctx := t.Context()
+	store := agentcache.NewStore(nil, config.AgentCacheConfig{})
+	t.Cleanup(store.Close)
+	bus := eventbus.NewMemoryBus()
+	t.Cleanup(func() { require.NoError(t, bus.Close()) })
+	s := &Server{
+		Cfg: &config.AgentRuntimeConfig{Agent: config.AgentConfig{
+			MasterURL:       "http://127.0.0.1:1",
+			CredentialsFile: filepath.Join(t.TempDir(), "agent.json"),
+		}},
+		Logger: zap.NewNop(),
+		Creds: &enrollment.Credentials{
+			AgentID: "agent-a",
+			Secret:  "secret-a",
+		},
+		Store:  store,
+		Bus:    bus,
+		Syncer: agentcache.NewSyncer(store, nil, bus, zap.NewNop(), time.Hour),
+	}
+	var err error
+	s.Reporter, err = s.buildReporter()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Reporter.Close(context.Background())) })
+	require.NoError(t, s.Reporter.Start(ctx))
+	admission := serverGenericAPIUsageSupport{server: s}
+	require.False(t, admission.SupportsGenericAPIUsage())
+	require.False(t, s.masterSupportsGenericAPIUsage())
+	startSupporting := func(t *testing.T, masterID string) {
+		t.Helper()
+		client := newOrderedAgentControlClient()
+		client.bootstrapCapabilities = []string{protocol.MasterCapabilityGenericAPIUsageV1}
+		client.bootstrapMasterID = masterID
+		session := s.Syncer.BeginControlSession(client)
+		authCache, err := s.startAgentAuthSession(ctx, client, session)
+		require.NoError(t, err)
+		require.True(t, admission.SupportsGenericAPIUsage())
+		require.True(t, s.masterSupportsGenericAPIUsage())
+		conn := &controlledControlSession{done: make(chan struct{})}
+		close(conn.done)
+		require.True(t, s.waitForAgentAuthSession(ctx, conn, authCache, session))
+	}
+
+	// 2. 断连和等待重连 bootstrap 时，入口继续接收，但上传暂停。
+	startSupporting(t, "master-before-restart")
+	require.True(t, s.canAcceptGenericAPIUsage())
+	require.True(t, admission.SupportsGenericAPIUsage())
+	require.False(t, s.masterSupportsGenericAPIUsage())
+	unsupported := newOrderedAgentControlClient()
+	unsupported.bootstrapMasterID = "master-after-restart"
+	startBlockedBootstrap := func(t *testing.T, response json.RawMessage, responseErr error) (resume func(), result <-chan error) {
+		t.Helper()
+		client := newOrderedAgentControlClient()
+		bootstrapStarted, resumeBootstrap := make(chan struct{}), make(chan struct{})
+		var resumeOnce sync.Once
+		resume = func() { resumeOnce.Do(func() { close(resumeBootstrap) }) }
+		t.Cleanup(resume)
+		client.bootstrap = func(ctx context.Context) (json.RawMessage, error) {
+			close(bootstrapStarted)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-resumeBootstrap:
+				return response, responseErr
+			}
+		}
+		session := s.Syncer.BeginControlSession(client)
+		started := make(chan error, 1)
+		go func() {
+			_, err := s.startAgentAuthSession(ctx, client, session)
+			started <- err
+		}()
+		select {
+		case <-bootstrapStarted:
+		case <-time.After(time.Second):
+			t.Fatal("reconnect did not start bootstrap")
+		}
+		return resume, started
+	}
+	resume, reconnectResult := startBlockedBootstrap(t, nil, errors.New("bootstrap unavailable"))
+	require.True(t, s.canAcceptGenericAPIUsage())
+	require.False(t, s.masterSupportsGenericAPIUsage())
+	resume()
+	require.Error(t, <-reconnectResult)
+	require.True(t, s.canAcceptGenericAPIUsage())
+	require.False(t, s.masterSupportsGenericAPIUsage())
+
+	// 3. 旧会话的 bootstrap 晚到时维持上次确认；新会话明确不支持时停止接收。
+	legacyBootstrap, err := unsupported.Call(ctx, consts.RPCAgentAuthBootstrap, nil)
+	require.NoError(t, err)
+	resume, reconnectResult = startBlockedBootstrap(t, legacyBootstrap, nil)
+	unsupportedSession := s.Syncer.BeginControlSession(unsupported)
+	resume()
+	require.Error(t, <-reconnectResult)
+	require.True(t, s.canAcceptGenericAPIUsage())
+	require.False(t, s.masterSupportsGenericAPIUsage())
+	unsupportedCache, err := s.startAgentAuthSession(ctx, unsupported, unsupportedSession)
+	require.NoError(t, err)
+	require.False(t, s.canAcceptGenericAPIUsage())
+	require.False(t, s.masterSupportsGenericAPIUsage())
+	s.stopAgentAuthSession(unsupportedCache)
+	require.False(t, s.canAcceptGenericAPIUsage())
+
+	// 4. 切换 Master 地址或重新登记后，新握手无响应时不沿用之前的能力。
+	for _, tc := range []struct {
+		name             string
+		switchEnrollment func(*Server)
+	}{
+		{
+			name:             "different master address",
+			switchEnrollment: func(s *Server) { s.Cfg.Agent.MasterURL = "http://127.0.0.1:2" },
+		},
+		{
+			name: "different agent registration",
+			switchEnrollment: func(s *Server) {
+				s.Creds = &enrollment.Credentials{
+					AgentID: "agent-b",
+					Secret:  "secret-b",
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startSupporting(t, "master-after-restart")
+			masterURL, creds := s.Cfg.Agent.MasterURL, s.Creds
+			tc.switchEnrollment(s)
+			require.False(t, s.canAcceptGenericAPIUsage())
+			noResponse := newOrderedAgentControlClient()
+			noResponse.bootstrap = func(context.Context) (json.RawMessage, error) {
+				return nil, errors.New("bootstrap unavailable")
+			}
+			session := s.Syncer.BeginControlSession(noResponse)
+			_, err := s.startAgentAuthSession(ctx, noResponse, session)
+			require.Error(t, err)
+			require.False(t, s.canAcceptGenericAPIUsage())
+			s.Cfg.Agent.MasterURL, s.Creds = masterURL, creds
+			require.False(t, s.canAcceptGenericAPIUsage())
+		})
+	}
+
+	// 5. 本地 Reporter 关闭后停止接收。
+	startSupporting(t, "master-after-restart")
+	require.NoError(t, s.Reporter.Close(ctx))
+	require.False(t, s.canAcceptGenericAPIUsage())
 }
 
 func (c *orderedAgentControlClient) Notify(method string, params any) error {
@@ -970,6 +1127,8 @@ func TestServerGenericAPIRoutesUseGatewayTokenMiddleware(t *testing.T) {
 			server.Store.SetToken(&models.Token{ID: 4, UserID: 5, Key: "disabled-token", Status: consts.StatusDisabled, ExpiredAt: -1})
 			server.Store.SetToken(&models.Token{ID: 5, UserID: 5, Key: "expired-token", Status: consts.StatusEnabled, ExpiredAt: time.Now().Add(-time.Hour).Unix()})
 			server.Store.SetToken(&models.Token{ID: 6, UserID: 8, Key: "group-disabled-token", Status: consts.StatusEnabled, ExpiredAt: -1})
+			server.Store.SetUser(&protocol.SyncedUser{ID: 5, GroupID: 1})
+			server.Store.SetUserGroup(&models.UserGroup{ID: 1, Status: consts.StatusEnabled, Name: "default"})
 			server.Store.SetUser(&protocol.SyncedUser{ID: 8, GroupID: 2})
 			server.Store.SetUserGroup(&models.UserGroup{ID: 2, Status: consts.StatusDisabled, Name: "disabled"})
 

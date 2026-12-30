@@ -1,13 +1,17 @@
 package plan
 
 import (
+	"context"
+	"encoding/json"
 	"sort"
 	"strconv"
 	"testing"
+	"time"
 
 	agentapp "github.com/VaalaCat/ai-gateway/internal/agent/app"
 	"github.com/VaalaCat/ai-gateway/internal/agent/cache"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/config"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/models"
@@ -17,6 +21,58 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
+
+type plannerBudgetRPC struct {
+	app.WSClient
+	requests chan []billing.QuotaOwner
+}
+
+func (c *plannerBudgetRPC) Call(_ context.Context, method string, params any) (json.RawMessage, error) {
+	if method != consts.RPCSyncFetchBudget {
+		panic("unexpected planner RPC: " + method)
+	}
+	owners := params.(protocol.FetchBudgetRequest).Owners
+	c.requests <- owners
+	return json.Marshal(protocol.BudgetData{Owners: owners, Sources: []billing.FundingSource{walletTestSource(7, 100)}})
+}
+
+func TestSolveBatchesBudgetAcrossModelChain(t *testing.T) {
+	client := &plannerBudgetRPC{requests: make(chan []billing.QuotaOwner, 4)}
+	store := cache.NewStore(client, config.AgentCacheConfig{})
+	t.Cleanup(store.Close)
+	syncer := cache.NewSyncer(store, client, nil, zap.NewNop(), 0)
+	store.OverrideVisiblePrivateChannels(7, nil)
+	loadPlanSettings(store, 10, 0)
+	for i, model := range []string{"one", "two", "filtered"} {
+		id := uint(i + 1)
+		store.SetChannel(&models.Channel{ChannelCore: models.ChannelCore{ID: id, Status: 1, Weight: 1}, Models: model})
+		store.SetModelConfig(&models.ModelConfig{ModelName: model, InputPrice: 1})
+	}
+	store.RebuildModelIndex()
+	solver := NewSolver(nil).(*defaultSolver)
+	solver.ChainBuilder = staticChainBuilder{models: []string{"one", "two", "filtered"}}
+	ui := &app.UserInfo{UserID: 7, GroupID: 2, TokenID: 17, TokenModels: []string{"one", "two"}}
+	solve := func() {
+		rctx := withRequest(modelOfferRelayContext(store, "one", ui, 0, llmkit.ProtocolOpenAIChat))
+		rctx.Input.StartTime = time.Now()
+		require.NoError(t, solver.Solve(rctx))
+		require.Equal(t, []string{"one:admin:1", "two:admin:2"}, attemptCandidateKeys(rctx.State.Plan.Attempts))
+	}
+	solve()
+	select {
+	case owners := <-client.requests:
+		want := billing.Request{UserID: 7, GroupID: 2, TokenID: 17, ChannelID: 1}.QuotaOwners()
+		want = append(want, billing.QuotaOwner{OwnerType: billing.OwnerChannel, OwnerID: 2})
+		require.ElementsMatch(t, want, owners)
+	default:
+		t.Fatal("冷请求没有批查预算")
+	}
+	solve()
+	require.Empty(t, client.requests)
+	require.True(t, syncer.EndControlSession(syncer.CurrentControlSession()))
+	solve()
+	require.Empty(t, client.requests)
+}
 
 func TestModelOfferPlanFinderSharesRelayCandidateRules(t *testing.T) {
 	tests := []struct {
@@ -32,7 +88,7 @@ func TestModelOfferPlanFinderSharesRelayCandidateRules(t *testing.T) {
 			prepare: func(t *testing.T, store *cache.Store) *app.UserInfo {
 				addPlanChannel(store, 1, "model-a", false, models.ChannelCore{})
 				store.SetModelConfig(&models.ModelConfig{ModelName: "model-a", InputPrice: 1})
-				store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2, Quota: 10})
+				applyOfferWallet(store, 10)
 				loadPlanSettings(store, 100, 10)
 				return &app.UserInfo{UserID: 7, TokenID: 17, GroupID: 2}
 			},
@@ -81,7 +137,7 @@ func TestModelOfferPlanFinderSharesRelayCandidateRules(t *testing.T) {
 				addPlanChannel(store, 1, "model-a", false, models.ChannelCore{})
 				addPlanChannel(store, 2, "model-a", true, models.ChannelCore{})
 				store.SetModelConfig(&models.ModelConfig{ModelName: "model-a", InputPrice: 1})
-				store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2, Quota: 0})
+
 				loadPlanSettings(store, 100, 0)
 				return &app.UserInfo{UserID: 7, TokenID: 17, GroupID: 2}
 			},
@@ -93,6 +149,7 @@ func TestModelOfferPlanFinderSharesRelayCandidateRules(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := cache.NewStore(nil, config.AgentCacheConfig{})
 			t.Cleanup(store.Close)
+			applyOfferWallet(store, 0)
 			ui := test.prepare(t, store)
 			// These parity fixtures model a synchronized, explicitly unpriced
 			// model unless the case supplied priced facts itself. A nil config is
@@ -130,8 +187,9 @@ func TestModelOfferPlanFinderSharesRelayCandidateRules(t *testing.T) {
 func TestModelOfferPlanFinderUsesDeterministicExhaustiveRoutingAndModes(t *testing.T) {
 	store := cache.NewStore(nil, config.AgentCacheConfig{})
 	t.Cleanup(store.Close)
+	applyOfferWallet(store, 1000)
 	loadPlanSettings(store, 1, 0) // Finder must not inherit Relay RetryMax truncation.
-	store.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2, Quota: 1_000})
+
 	store.SetTokenRoutings(17, map[string]*protocol.SyncedRouting{
 		"route": {
 			ID: 101, Name: "route", Scope: "token", TokenID: 17, Enabled: true,
@@ -273,7 +331,7 @@ func TestModelOfferPlanFinderFailsClosedWhenPlannerOrQuotaFactsAreUnavailable(t 
 	missingConfigStore := cache.NewStore(nil, config.AgentCacheConfig{})
 	t.Cleanup(missingConfigStore.Close)
 	addPlanChannel(missingConfigStore, 1, "model-a", false, models.ChannelCore{})
-	missingConfigStore.SetUser(&protocol.SyncedUser{ID: 7, GroupID: 2, Quota: 1_000})
+
 	missingConfigStore.RebuildModelIndex()
 	loadPlanSettings(missingConfigStore, 100, 0)
 	missingConfigPlan, missingConfigErr := NewModelOfferPlanFinder(missingConfigStore).Find(
@@ -298,6 +356,7 @@ func TestModelOfferPlanFinderFailsClosedWhenPlannerOrQuotaFactsAreUnavailable(t 
 }
 
 func addPlanChannel(store *cache.Store, id uint, model string, free bool, core models.ChannelCore) {
+	store.ApplyBudget(protocol.BudgetData{Owners: []billing.QuotaOwner{{OwnerType: billing.OwnerChannel, OwnerID: id}}})
 	core.ID = id
 	core.Status = consts.StatusEnabled
 	if core.Weight == 0 {
@@ -396,4 +455,8 @@ func TestModelOfferGeminiOnlyAdvertisesNativeGemini(t *testing.T) {
 			require.Equal(t, tc.want, len(offer.Modes) > 0)
 		})
 	}
+}
+
+func applyOfferWallet(store *cache.Store, limit int64) {
+	store.ApplyBudget(protocol.BudgetData{Owners: billing.Request{UserID: 7, TokenID: 17, GroupID: 2}.QuotaOwners(), Sources: []billing.FundingSource{walletTestSource(7, limit)}})
 }

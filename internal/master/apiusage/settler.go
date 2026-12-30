@@ -4,13 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	corebilling "github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
+	"github.com/VaalaCat/ai-gateway/internal/master/billing"
 	"github.com/VaalaCat/ai-gateway/internal/master/logqueue"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/deliveryqueue"
-	"github.com/VaalaCat/ai-gateway/internal/pkg/events"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -25,9 +27,12 @@ type APIRequestLogQueue interface {
 }
 
 type APISettlement struct {
-	RequestID     string
-	Quota         int64
-	SourceAgentID string
+	RequestID         string
+	Quota             int64
+	SourceAgentID     string
+	FundingSourceID   uint
+	FundingSourceName string
+	PlanID            uint
 }
 
 type APIUsageSettler struct {
@@ -55,18 +60,37 @@ func (s *APIUsageSettler) Settle(ctx context.Context, entry protocol.APIUsageEnt
 	if err != nil {
 		return settlement, err
 	}
-	if service != nil && entry.ProviderDispatchKnown && entry.ProviderDispatched {
-		settlement.Quota = service.PricePerCall
+	usage := entry.BillingUsage()
+	var price int64
+	if service != nil {
+		price = service.PricePerCall
 	}
 	if s.app == nil {
+		if usage.Dispatched {
+			settlement.Quota = price
+		}
 		return settlement, nil
 	}
-	inserted, depleted, err := s.apply(ctx, entry, settlement)
-	if err != nil || !inserted {
+	charge, err := billing.CommitCharge(dao.NewContextWithContext(s.app, ctx), billing.ChargeInput{
+		RequestID: entry.RequestID, Usage: usage, Request: corebilling.Request{
+			Kind: corebilling.RequestAPI, StartedAt: time.Unix(entry.BillingStartedAt(), 0), UserID: entry.UserID,
+			GroupID: entry.GroupID, TokenID: entry.TokenID, Pricing: corebilling.Pricing{PricePerCall: price},
+		},
+	})
+	settlement.Quota = charge.Settlement.Costs.TotalCost
+	if err != nil || !charge.Inserted {
 		return settlement, err
 	}
+	settlement.FundingSourceID = charge.Settlement.FundingSourceID
+	settlement.FundingSourceName = charge.FundingSourceName
+	settlement.PlanID = charge.PlanID
+	if charge.UserMissing {
+		s.logger.Warn("计费用户已删除", zap.Uint("user_id", entry.UserID), zap.String("request_id", entry.RequestID))
+	}
+	if err := billing.PublishChargeUsages(ctx, s.bus, entry.SourceAgentID, charge); err != nil {
+		s.logger.Warn("回送已提交用量失败", zap.Error(err))
+	}
 	s.enqueueLog(entry, settlement, service, missing)
-	s.publish(ctx, entry, settlement, depleted)
 	return settlement, nil
 }
 
@@ -81,21 +105,6 @@ func (s *APIUsageSettler) findService(ctx context.Context, id uint) (*models.API
 	return service, false, err
 }
 
-func (s *APIUsageSettler) apply(ctx context.Context, entry protocol.APIUsageEntry, settlement APISettlement) (bool, bool, error) {
-	var inserted, depleted bool
-	daoCtx := dao.NewContextWithContext(s.app, ctx)
-	err := dao.RunInTx(daoCtx, func(txCtx dao.Context) error {
-		inserted = true
-		if settlement.Quota <= 0 || entry.UserID == 0 {
-			return nil
-		}
-		remaining, err := dao.NewAdminMutation(txCtx).User().DeductQuota(entry.UserID, settlement.Quota)
-		depleted = remaining < 0
-		return err
-	})
-	return inserted, depleted, err
-}
-
 func (s *APIUsageSettler) enqueueLog(entry protocol.APIUsageEntry, settlement APISettlement, service *models.APIService, serviceMissing bool) {
 	if s.logs == nil {
 		return
@@ -108,27 +117,6 @@ func (s *APIUsageSettler) enqueueLog(entry protocol.APIUsageEntry, settlement AP
 	batch.APIRequest.ServiceMissingAtSettlement = serviceMissing
 	if result := s.logs.Enqueue(batch); !result.Accepted {
 		s.logger.Warn("api request log delivery not accepted", zap.String("request_id", entry.RequestID), zap.Bool("dropped", result.Dropped), zap.String("reason", result.Error))
-	}
-}
-
-func (s *APIUsageSettler) publish(ctx context.Context, entry protocol.APIUsageEntry, settlement APISettlement, depleted bool) {
-	if s.bus == nil || entry.UserID == 0 {
-		return
-	}
-	var user models.User
-	if err := s.app.GetCoreDB().WithContext(ctx).First(&user, entry.UserID).Error; err == nil {
-		groupID := user.GroupID
-		if groupID == 0 {
-			groupID = 1
-		}
-		if err := events.PublishUserQuotaSync(ctx, s.bus, protocol.UserQuotaSync{AgentID: settlement.SourceAgentID, Users: []protocol.SyncedUser{{ID: user.ID, GroupID: groupID, Quota: user.Quota}}}); err != nil {
-			s.logger.Warn("publish api user.quota_synced failed", zap.Error(err))
-		}
-	}
-	if depleted {
-		if err := events.PublishUserQuotaDepleted(ctx, s.bus, models.User{ID: entry.UserID}); err != nil {
-			s.logger.Warn("publish api user.quota_depleted failed", zap.Error(err))
-		}
 	}
 }
 

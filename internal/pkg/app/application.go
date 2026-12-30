@@ -24,8 +24,6 @@ type Application interface {
 	SetPublisher(Publisher)
 	GetSettler() Settler
 	SetSettler(Settler)
-	GetQuotaChecker() QuotaChecker
-	SetQuotaChecker(QuotaChecker)
 	GetAgentServer() AgentServer
 	SetAgentServer(AgentServer)
 	GetStore() Store

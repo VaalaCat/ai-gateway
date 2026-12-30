@@ -32,17 +32,18 @@ func (h *Handler) Overview(c *app.Context, _ api.EmptyRequest) (OverviewResponse
 			return OverviewResponse{}, api.InternalError("stats query failed", err)
 		}
 
-		user, err := q.User().GetByID(uid)
+		wallets, err := q.Billing().WalletBalances([]uint{uid})
 		if err != nil {
 			return OverviewResponse{}, api.InternalError("stats query failed", err)
 		}
 
+		wallet := wallets[uid]
 		return OverviewResponse{
 			Tokens:    userTokenCount,
 			UsageLogs: userLogCount,
 			TotalCost: totalCost,
-			Quota:     &user.Quota,
-			UsedQuota: &user.UsedQuota,
+			Quota:     &wallet.Remaining,
+			UsedQuota: &wallet.Used,
 		}, nil
 	}
 

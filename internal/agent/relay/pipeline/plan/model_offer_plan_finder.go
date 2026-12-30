@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/executionmode"
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
@@ -84,12 +85,31 @@ func (f *ModelOfferPlanFinder) Find(ctx context.Context, query ModelOfferPlanQue
 	result.RealModels = sortedUniqueModels(chain.Models)
 
 	pool := channelPoolImpl{}
+	at := time.Now()
+	owners := modelBudgetRequest(query.UserInfo, at).QuotaOwners()
+	batches := make(map[string][]ScoredCandidate, len(result.RealModels))
 	for _, realModel := range result.RealModels {
 		if !allowedModelForViewer(realModel, query.UserInfo) {
 			result.addBlock(ModelOfferPlanBlockedModelWhitelist)
 			continue
 		}
 		candidates := pool.availableFromStore(f.store, query.UserInfo, realModel, query.ForcedChannelID)
+		candidates = excludeExpiredChannels(candidates, at)
+		if len(candidates) == 0 {
+			continue
+		}
+		owners = appendCandidateBudgetOwners(owners, candidates, query.UserInfo)
+		batches[realModel] = candidates
+	}
+	if len(batches) == 0 {
+		return result, nil
+	}
+	var budget protocol.BudgetData
+	if reader, ok := f.store.(app.BudgetReader); ok && len(owners) > 0 {
+		budget = reader.GetBudget(ctx, owners, at)
+	}
+	for _, realModel := range result.RealModels {
+		candidates := batches[realModel]
 		if len(candidates) == 0 {
 			continue
 		}
@@ -99,6 +119,8 @@ func (f *ModelOfferPlanFinder) Find(ctx context.Context, query ModelOfferPlanQue
 			RequestContext:    ctx,
 			RealModel:         realModel,
 			RequireQuotaFacts: true,
+			StartedAt:         at,
+			Budget:            budget,
 		}, candidates, defaultCandidateFilters())
 		if dropCode == DropFactsUnavailable {
 			return result.withoutCandidates(), ErrModelOfferPlanFactsUnavailable

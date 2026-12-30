@@ -21,5 +21,10 @@ func (h *Handler) Get(c *app.Context, req api.IDPathRequest) (models.User, error
 		return models.User{}, api.NotFoundError(consts.ErrNotFound)
 	}
 	user.Password = ""
+	balances, err := q.Billing().WalletBalances([]uint{user.ID})
+	if err != nil {
+		return models.User{}, api.InternalError("get wallet failed", err)
+	}
+	user.Quota, user.UsedQuota = balances[user.ID].Remaining, balances[user.ID].Used
 	return *user, nil
 }

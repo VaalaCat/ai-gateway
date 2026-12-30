@@ -7,17 +7,7 @@ import (
 	"github.com/VaalaCat/ai-gateway/internal/models"
 )
 
-// WindowFilter 描述对 channel_daily_billings.date 的过滤方式。
-// Kind:
-//
-//	"all"   → 不限日期(lifetime)
-//	"since" → date >= SinceDate
-//	"month" → date LIKE MonthPrefix+'%'
-type WindowFilter struct {
-	Kind        string
-	SinceDate   string // "YYYY-MM-DD"
-	MonthPrefix string // "YYYY-MM"
-}
+type WindowFilter = models.ChannelWindowFilter
 
 // ResolveWindow 把限额窗口 + now 解析成 date 过滤条件。now 应为 UTC。
 func ResolveWindow(window string, days int, now time.Time) (WindowFilter, error) {

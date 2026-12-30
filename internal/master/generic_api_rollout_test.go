@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/genericapi"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
@@ -24,7 +25,7 @@ func (rolloutPermissionGate) AllowInvoke(context.Context, uint, uint, uint, uint
 
 type rolloutQuotaGate struct{}
 
-func (rolloutQuotaGate) Allow(context.Context, uint, protocol.SyncedAPIService) error { return nil }
+func (rolloutQuotaGate) Allow(context.Context, billing.Request) error { return nil }
 
 type rolloutServiceRouteFinder struct{}
 

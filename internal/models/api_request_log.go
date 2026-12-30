@@ -49,5 +49,8 @@ type APIRequestLog struct {
 	RateLimitHits              datatypes.JSONSlice[RateLimitHit] `gorm:"type:text" json:"rate_limit_hits"`
 	UnitPrice                  int64                             `json:"unit_price"`
 	TotalCost                  int64                             `json:"total_cost"`
+	FundingSourceID            uint                              `gorm:"not null;default:0" json:"funding_source_id"`
+	FundingSourceName          string                            `gorm:"not null;default:''" json:"funding_source_name"`
+	PlanID                     uint                              `gorm:"not null;default:0" json:"plan_id"`
 	CreatedAt                  int64                             `gorm:"autoCreateTime;index" json:"created_at"`
 }

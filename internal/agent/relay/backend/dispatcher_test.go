@@ -194,6 +194,20 @@ func TestDispatcherFinalizesTokenCounts(t *testing.T) {
 }
 
 // TestDispatcherPreservesFullyCachedInput 验证缓存输入不被本地文本估算重复记入普通输入。
+func TestDispatcherFailedAttemptKeepsOnlyProviderUsage(t *testing.T) {
+	for _, counts := range []state.AttemptResult{{}, {CompletionTokens: 7, CacheReadTokens: 11}} {
+		counts.Err = errors.New("upstream failed")
+		counts.ResponseText = "partial response text"
+		d := &Dispatcher{Backends: map[state.RelayMode]Backend{state.ModeNative: &fakeBackend{result: counts}}}
+		rctx := &state.RelayContext{Input: state.RelayInput{Body: []byte(`{"messages":[{"role":"user","content":"hello"}]}`)}}
+		result := d.Dispatch(rctx, state.Attempt{Mode: state.ModeNative, RealModel: "gpt-4o"})
+		require.ErrorIs(t, result.Err, counts.Err)
+		require.Zero(t, result.PromptTokens)
+		require.Equal(t, counts.CompletionTokens, result.CompletionTokens)
+		require.Equal(t, counts.CacheReadTokens, result.CacheReadTokens)
+	}
+}
+
 func TestDispatcherPreservesFullyCachedInput(t *testing.T) {
 	// 1. 上游报告全部输入来自缓存，完成文本仍有独立输出计数。
 	for _, counts := range []state.AttemptResult{

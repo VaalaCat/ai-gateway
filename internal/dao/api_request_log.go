@@ -7,14 +7,16 @@ import (
 
 type APIRequestLogFilter struct {
 	listfilter.TimeWindow
-	UserID        *uint
-	APIServiceID  *uint
-	APIServiceIDs *[]uint
-	APIRouteID    *uint
-	APIUpstreamID *uint
-	TokenID       *uint
-	StatusCode    *int
-	RequestID     string
+	UserID          *uint
+	FundingSourceID *uint
+	PlanID          *uint
+	APIServiceID    *uint
+	APIServiceIDs   *[]uint
+	APIRouteID      *uint
+	APIUpstreamID   *uint
+	TokenID         *uint
+	StatusCode      *int
+	RequestID       string
 }
 
 type APIRequestLogQuery interface {
@@ -96,6 +98,12 @@ func (q *apiRequestLogQuery) List(opts ListOptions, filter APIRequestLogFilter) 
 	db = filter.TimeWindow.Apply(db, "created_at")
 	if filter.UserID != nil {
 		db = db.Where("user_id = ?", *filter.UserID)
+	}
+	if filter.FundingSourceID != nil {
+		db = db.Where("funding_source_id = ?", *filter.FundingSourceID)
+	}
+	if filter.PlanID != nil {
+		db = db.Where("plan_id = ?", *filter.PlanID)
 	}
 	if filter.APIServiceID != nil {
 		db = db.Where("api_service_id = ?", *filter.APIServiceID)

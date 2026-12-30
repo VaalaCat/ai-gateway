@@ -2,80 +2,94 @@ package genericapi
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/agent/cache"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
+	"github.com/VaalaCat/ai-gateway/internal/config"
+	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/VaalaCat/ai-gateway/internal/settings"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
-type quotaFacts struct {
-	user  *protocol.SyncedUser
-	found bool
-	err   error
+type quotaBudgetStub struct {
+	data  protocol.BudgetData
 	calls int
 }
 
-func (f *quotaFacts) FindUser(context.Context, uint) (*protocol.SyncedUser, bool, error) {
-	f.calls++
-	return f.user, f.found, f.err
+func (s *quotaBudgetStub) GetBudget(_ context.Context, _ []billing.QuotaOwner, _ time.Time) protocol.BudgetData {
+	s.calls++
+	return s.data
+}
+
+func TestAPIGateUnknownVsEmpty(t *testing.T) {
+	user := billing.QuotaOwner{OwnerType: billing.OwnerUser, OwnerID: 7}
+	for _, tc := range []struct {
+		name   string
+		budget protocol.BudgetData
+		paid   bool
+		want   error
+	}{
+		{name: "未知可放行", paid: true},
+		{name: "已知无来源", budget: protocol.BudgetData{Owners: []billing.QuotaOwner{user}}, paid: true, want: ErrInsufficientQuota},
+		{name: "免费仍检查次数", budget: protocol.BudgetData{Owners: []billing.QuotaOwner{user}, Limits: []billing.Quota{{ID: 1, OwnerType: user.OwnerType, OwnerID: user.OwnerID, QuotaSpec: billing.QuotaSpec{Metric: billing.MetricCalls}}}}, want: ErrInsufficientQuota},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &quotaBudgetStub{data: tc.budget}
+			err := NewQuotaGate(stub, &quotaSettings{}).Allow(t.Context(), billing.Request{Kind: billing.RequestAPI, UserID: 7, StartedAt: time.Now(), Pricing: billing.Pricing{ConsumesQuota: tc.paid}})
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, 1, stub.calls)
+		})
+	}
 }
 
 type quotaSettings struct{ current settings.AgentSettings }
 
 func (s *quotaSettings) Settings() settings.AgentSettings { return s.current }
 
-func TestQuotaGateFreeAndSystemRequestsSkipUserLookup(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		userID  uint
-		service protocol.SyncedAPIService
-	}{
-		{name: "free", userID: 7, service: protocol.SyncedAPIService{ConsumesQuota: false}},
-		{name: "system", userID: 0, service: protocol.SyncedAPIService{ConsumesQuota: true}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			facts := &quotaFacts{err: errors.New("must not be called")}
-			gate := NewQuotaGate(facts, &quotaSettings{})
-			require.NoError(t, gate.Allow(context.Background(), test.userID, test.service))
-			require.Zero(t, facts.calls)
-		})
-	}
+type silentBudgetRPC struct {
+	app.WSClient
+	calls   atomic.Int32
+	started chan struct{}
 }
 
-func TestQuotaGateRequiresQuotaStrictlyAboveCurrentReserve(t *testing.T) {
-	settingsFinder := &quotaSettings{current: settings.AgentSettings{MinQuotaReserve: 10}}
-	for _, test := range []struct {
-		name    string
-		quota   int64
-		wantErr error
-	}{
-		{name: "reserve plus one", quota: 11},
-		{name: "equal reserve", quota: 10, wantErr: ErrInsufficientQuota},
-		{name: "zero", quota: 0, wantErr: ErrInsufficientQuota},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			facts := &quotaFacts{user: &protocol.SyncedUser{ID: 7, Quota: test.quota}, found: true}
-			gate := NewQuotaGate(facts, settingsFinder)
-			err := gate.Allow(context.Background(), 7, protocol.SyncedAPIService{ConsumesQuota: true})
-			require.ErrorIs(t, err, test.wantErr)
-			require.Equal(t, 1, facts.calls)
-		})
+func (c *silentBudgetRPC) Call(ctx context.Context, _ string, _ any) (json.RawMessage, error) {
+	if c.calls.Add(1) == 1 {
+		close(c.started)
 	}
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
-func TestQuotaGateMissingOrFailedUserFactIsUnavailable(t *testing.T) {
-	for _, test := range []struct {
-		name  string
-		facts *quotaFacts
-	}{
-		{name: "missing", facts: &quotaFacts{}},
-		{name: "rpc error", facts: &quotaFacts{err: errors.New("rpc unavailable")}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			gate := NewQuotaGate(test.facts, &quotaSettings{})
-			require.ErrorIs(t, gate.Allow(context.Background(), 7, protocol.SyncedAPIService{ConsumesQuota: true}), ErrQuotaFactsUnavailable)
-		})
+func TestAPIGateBudgetNoReplyStopsWaitingOnCancellation(t *testing.T) {
+	client := &silentBudgetRPC{started: make(chan struct{})}
+	store := cache.NewStore(client, config.AgentCacheConfig{})
+	t.Cleanup(store.Close)
+	syncer := cache.NewSyncer(store, client, nil, zap.NewNop(), 0)
+	t.Cleanup(func() { syncer.EndControlSession(syncer.CurrentControlSession()) })
+	gate := NewQuotaGate(store, store)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- gate.Allow(ctx, billing.Request{Kind: billing.RequestAPI, UserID: 7, TokenID: 8, GroupID: 9, StartedAt: time.Now(), Pricing: billing.Pricing{ConsumesQuota: true}})
+	}()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		t.Fatal("缺少冷预算查询")
 	}
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("预算不回包时未停止等待")
+	}
+	require.EqualValues(t, 1, client.calls.Load())
 }

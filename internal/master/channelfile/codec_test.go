@@ -13,7 +13,7 @@ import (
 
 func TestDecode(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		body := `{"schema_version":1,"kind":"admin_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"main","status":1,"type":1,"key":"secret","base_url":"","models":[],"model_mapping":{},"weight":1,"priority":0,"proxy_url":"","header_override":"","supported_api_types":"","endpoints":"","passthrough_enabled":false,"use_legacy_adaptor":false,"organization":"","api_version":"","system_prompt":"","system_prompt_in_input":false,"role_mapping":"","param_override":"","setting":"","tag":"","remark":"","test_model":"","auto_ban":0,"status_code_mapping":"","other_settings":"","disable_keepalive":false,"resilience":{},"price_ratio":1,"free":false,"limit":{},"affinity":{}}]}`
+		body := `{"schema_version":1,"kind":"admin_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"main","status":1,"type":1,"key":"secret","base_url":"","models":[],"model_mapping":{},"weight":1,"priority":0,"proxy_url":"","header_override":"","supported_api_types":"","endpoints":"","passthrough_enabled":false,"use_legacy_adaptor":false,"organization":"","api_version":"","system_prompt":"","system_prompt_in_input":false,"role_mapping":"","param_override":"","setting":"","tag":"","remark":"","test_model":"","auto_ban":0,"status_code_mapping":"","other_settings":"","disable_keepalive":false,"resilience":{},"price_ratio":1,"free":false,"disable_at":0,"affinity":{}}]}`
 		envelope, err := Decode[AdminChannel](strings.NewReader(body), KindAdminChannels)
 		if err != nil {
 			t.Fatal(err)
@@ -55,6 +55,32 @@ func TestDecode(t *testing.T) {
 }
 
 func TestDecodeAdminChannelImport(t *testing.T) {
+	t.Run("restores legacy v1 cutoff and equivalent quota rules", func(t *testing.T) {
+		body := `{"schema_version":1,"kind":"admin_channels","channels":[{"name":"empty","limit":{}},{"name":"calls","limit":{"disable_at":1893456000,"rules":[{"metric":"cost","window":"weekly","threshold":25}]}}]}`
+		file, err := DecodeAdminChannelImport(strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := file.Channels[1]
+		if ch.DisableAt != 1893456000 || len(ch.Quotas) != 1 || ch.Quotas[0].Metric != "raw_cost" || ch.Quotas[0].Limit != 25 || ch.Quotas[0].Period.Kind != "weekly" {
+			t.Fatalf("incorrect conversion: %+v", ch)
+		}
+		var out bytes.Buffer
+		if err := Encode(&out, file); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), `"limit": {`) {
+			t.Fatalf("export still contains old limit: %s", out.String())
+		}
+	})
+	t.Run("rolling rules need manual reconfiguration; BYOK drops public settings", func(t *testing.T) {
+		body := `{"schema_version":1,"kind":"admin_channels","channels":[{"name":"rolling","limit":{"rules":[{"metric":"calls","window":"rolling_days","days":7,"threshold":100}]}}]}`
+		assertChannelFileErrorCode(t, DecodeAdminChannelImport, body, "legacy_rolling_quota")
+		if _, err := DecodeBYOKChannelImport(strings.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+		assertChannelFileErrorCode(t, DecodeAdminChannelImport, strings.Replace(body, `"days":7`, `"oops":7`, 1), "invalid_channel_file")
+	})
 	t.Run("projects BYOK fields into admin channel", func(t *testing.T) {
 		body := `{"schema_version":1,"kind":"byok_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"mine","status":1,"type":1,"key":"secret","base_url":"https://example.com","models":["qwen"],"model_mapping":{"qwen":"upstream"},"weight":2,"priority":3,"affinity":{"enabled":true}}]}`
 		envelope, err := DecodeAdminChannelImport(strings.NewReader(body))
@@ -90,7 +116,7 @@ func TestDecodeAdminChannelImport(t *testing.T) {
 
 func TestDecodeBYOKChannelImport(t *testing.T) {
 	t.Run("projects admin fields and drops admin-only fields", func(t *testing.T) {
-		body := `{"schema_version":1,"kind":"admin_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"shared","status":1,"type":1,"key":"secret","base_url":"https://example.com","models":["qwen"],"model_mapping":{"qwen":"upstream"},"weight":2,"priority":3,"proxy_url":"http://proxy","header_override":"{\"x\":\"y\"}","disable_keepalive":true,"resilience":{"max_retries":2},"price_ratio":2,"free":true,"limit":{"disable_at":1,"rules":[]},"affinity":{"enabled":true}}]}`
+		body := `{"schema_version":1,"kind":"admin_channels","exported_at":"2026-07-16T00:00:00Z","channels":[{"name":"shared","status":1,"type":1,"key":"secret","base_url":"https://example.com","models":["qwen"],"model_mapping":{"qwen":"upstream"},"weight":2,"priority":3,"proxy_url":"http://proxy","header_override":"{\"x\":\"y\"}","disable_keepalive":true,"resilience":{"max_retries":2},"price_ratio":2,"free":true,"disable_at":1,"quotas":[{"metric":"calls","limit":20,"period":{"kind":"daily"}}],"affinity":{"enabled":true}}]}`
 		envelope, err := DecodeBYOKChannelImport(strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
@@ -107,7 +133,7 @@ func TestDecodeBYOKChannelImport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, field := range []string{"proxy_url", "header_override", "disable_keepalive", "resilience", "price_ratio", "free", "limit"} {
+		for _, field := range []string{"proxy_url", "header_override", "disable_keepalive", "resilience", "price_ratio", "free", "disable_at", "quotas"} {
 			if strings.Contains(string(encoded), `"`+field+`"`) {
 				t.Fatalf("admin-only field %q survived projection: %s", field, encoded)
 			}

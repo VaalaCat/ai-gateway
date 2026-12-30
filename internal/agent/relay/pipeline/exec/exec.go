@@ -243,6 +243,18 @@ func (e *Executor) recordOutcome(
 	out.ExecutionAgentID = ""
 	if outcome.ProviderDispatched {
 		out.ExecutionAgentID = outcome.ExecutionAgentID
+		// 保存本次计费资料，后面的候选仍可更新最终结果。
+		if attempt.Channel != nil {
+			channel := *attempt.Channel
+			attempt.Channel = &channel
+		}
+		out.LastDispatched = &state.DispatchedAttempt{
+			Attempt:          attempt,
+			Result:           outcome.Result,
+			ExecutionAgentID: outcome.ExecutionAgentID,
+			AgentRouteID:     route.AgentRouteID,
+			AgentRoutePath:   outcome.Path,
+		}
 	}
 	out.RouteSourceAgentID = e.SourceAgentID
 	out.AgentRouteID = route.AgentRouteID

@@ -69,6 +69,7 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock("sonner", () => ({ toast: state.toast }));
+vi.mock("@/lib/auth", () => ({ useAuth: () => ({isAdmin:true}) }));
 vi.mock("@/lib/api/channels", () => ({
   useChannels: () => ({
     data: { data: state.channels, total: state.channels.length },

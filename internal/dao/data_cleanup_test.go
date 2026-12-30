@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
@@ -19,7 +21,7 @@ import (
 
 func TestCleanupTableRegistryIsExactAllowList(t *testing.T) {
 	want := []string{
-		"core:billing_logs", "log:channel_daily_billings", "log:token_daily_billings", "log:request_logs",
+		"core:billing_logs", "core:api_billing_logs", "core:quota_usages", "log:channel_daily_billings", "log:token_daily_billings", "log:request_logs",
 		"log:request_traces", "log:usage_duration_histograms", "log:usage_hourly_buckets",
 		"log:usage_tps_histograms", "log:usage_ttft_histograms", "log:usage_user_tps_histograms",
 		"log:usage_user_ttft_histograms",
@@ -42,6 +44,7 @@ func TestCleanupTableRegistryIsExactAllowList(t *testing.T) {
 		"invite_redemptions", "master_signing_keys", "billing_projection_baselines", "history_migrations",
 		"history_cursors", "log_history_aggregate_merges", "database_layouts",
 		"announcements", "announcement_groups", "announcement_seens",
+		"quotas", "funding_sources", "plans",
 	} {
 		_, ok := FindCleanupTable("core", forbidden)
 		require.False(t, ok, forbidden)
@@ -51,10 +54,162 @@ func TestCleanupTableRegistryIsExactAllowList(t *testing.T) {
 		{"core", "token_daily_billings"}, {"core", "channel_daily_billings"},
 		{"core", "billing_hourly_buckets"}, {"core", "billing_projection_receipts"},
 		{"other", "request_logs"},
+		{"log", "api_billing_logs"}, {"log", "quota_usages"},
 	} {
 		_, ok := FindCleanupTable(invalid[0], invalid[1])
 		require.False(t, ok, invalid)
 	}
+}
+
+func TestCleanupAPIBillingLogs(t *testing.T) {
+	core, logs := setupStrictSplitDBs(t)
+	cutoff := time.Now().UTC().Truncate(24 * time.Hour).Add(-4 * 24 * time.Hour)
+	var rows []models.APIBillingLog
+	for i := range 502 {
+		rows = append(rows, models.APIBillingLog{RequestID: fmt.Sprintf("old-%d!", i), CreatedAt: cutoff.Unix() - 1})
+	}
+	rows = append(rows, models.APIBillingLog{RequestID: "boundary", CreatedAt: cutoff.Unix()},
+		models.APIBillingLog{RequestID: "recent", StartedAt: cutoff.Unix() - 100, CreatedAt: time.Now().Add(-time.Hour).Unix()})
+	require.NoError(t, core.CreateInBatches(rows, 100).Error)
+	request := CleanupTableRequest{Database: "core", Table: "api_billing_logs", Cutoff: cutoff}
+	preview, err := PreviewCleanupTable(t.Context(), core, logs, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 504, preview.Total)
+	require.EqualValues(t, 502, preview.ToDelete)
+	request.Cutoff = time.Now().UTC().Truncate(24 * time.Hour)
+	protected, err := PreviewCleanupTable(t.Context(), core, logs, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 503, protected.ToDelete)
+	request.Cutoff = cutoff
+	request.SnapshotMaxKey = "old-api"
+	_, err = DeleteCleanupTableBatch(t.Context(), core, logs, request)
+	require.ErrorIs(t, err, ErrInvalidCleanupSnapshot)
+	require.NoError(t, core.Create(&models.APIBillingLog{RequestID: "!backdated", CreatedAt: cutoff.Unix() - 2}).Error)
+	request.SnapshotMaxKey = preview.SnapshotMaxKey
+	first, err := DeleteCleanupTableBatch(t.Context(), core, logs, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 500, first.Deleted)
+	require.True(t, first.HasMore)
+	request.SnapshotMaxKey = first.NextSnapshotMaxKey
+	second, err := DeleteCleanupTableBatch(t.Context(), core, logs, request)
+	require.NoError(t, err)
+	require.Equal(t, CleanupBatchResult{Deleted: 2}, second)
+	var ids []string
+	require.NoError(t, core.Model(&models.APIBillingLog{}).Order("request_id").Pluck("request_id", &ids).Error)
+	require.Equal(t, []string{"!backdated", "boundary", "recent"}, ids)
+}
+
+func TestCleanupQuotaUsage(t *testing.T) {
+	core, logDB := setupStrictSplitDBs(t)
+	cutoff := time.Date(2026, 3, 31, 0, 0, 0, 0, time.UTC)
+	day := int64(24 * 60 * 60)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	require.NoError(t, err)
+	monthAnchor := time.Date(2026, 1, 31, 3, 0, 0, 0, loc)
+	monthStart := time.Date(2026, 2, 27, 19, 0, 0, 0, time.UTC).Unix()
+	quotas := []models.Quota{
+		{ID: 1, PeriodKind: billing.PeriodDaily},
+		{ID: 2, PeriodKind: billing.PeriodLifetime},
+		{ID: 3, PeriodKind: billing.PeriodMonthly, PeriodAnchor: monthAnchor.Unix(), PeriodTimezone: loc.String()},
+		{ID: 4, PeriodKind: billing.PeriodInterval, PeriodAnchor: cutoff.Unix() - 18001, PeriodDurationSeconds: 18001},
+		{ID: 5, PeriodKind: billing.PeriodWeekly, PeriodAnchor: cutoff.Unix()},
+		{ID: 6, PeriodKind: billing.PeriodDaily, PeriodTimezone: "invalid"},
+		{ID: 7, PeriodKind: billing.PeriodInterval, PeriodDurationSeconds: -1},
+		{ID: 8, PeriodKind: billing.PeriodDaily},
+	}
+	require.NoError(t, core.Create(&quotas).Error)
+	require.NoError(t, core.Exec("UPDATE quotas SET period_anchor = 'invalid' WHERE id = 8").Error)
+	rows := []models.QuotaUsage{
+		{QuotaID: 1, PeriodStart: cutoff.Unix() - day},
+		{QuotaID: 1, PeriodStart: cutoff.Unix()},
+		{QuotaID: 2, PeriodStart: 0},
+		{QuotaID: 3, PeriodStart: monthStart},
+		{QuotaID: 3, PeriodStart: monthStart + day}, // 非锚点，无法确定所属周期
+		{QuotaID: 4, PeriodStart: cutoff.Unix() - 18001},
+		{QuotaID: 5, PeriodStart: cutoff.Unix() - 7*day},
+		{QuotaID: 6, PeriodStart: cutoff.Unix() - day},
+		{QuotaID: 7, PeriodStart: cutoff.Unix() - day},
+		{QuotaID: 90, PeriodStart: cutoff.Unix() - day},
+		{QuotaID: 8, PeriodStart: cutoff.Unix() - day},
+		{QuotaID: 5, PeriodStart: cutoff.Unix() - day}, // 不是此周的起点
+	}
+	require.NoError(t, core.Create(&rows).Error)
+	request := CleanupTableRequest{Database: "core", Table: "quota_usages", Cutoff: cutoff}
+	preview, err := PreviewCleanupTable(t.Context(), core, logDB, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 12, preview.Total)
+	require.EqualValues(t, 4, preview.ToDelete)
+	request.SnapshotMaxKey = preview.SnapshotMaxKey
+	result, err := DeleteCleanupTableBatch(t.Context(), core, logDB, request)
+	require.NoError(t, err)
+	require.Equal(t, CleanupBatchResult{Deleted: 4}, result)
+	var remaining []models.QuotaUsage
+	require.NoError(t, core.Find(&remaining).Error)
+	require.ElementsMatch(t, []models.QuotaUsage{rows[1], rows[2], rows[4], rows[7], rows[8], rows[9], rows[10], rows[11]}, remaining)
+	var count int64
+	require.NoError(t, core.Model(&models.Quota{}).Count(&count).Error)
+	require.EqualValues(t, len(quotas), count)
+}
+
+func TestCleanupBillingProtectionIsFixedAtPreview(t *testing.T) {
+	core, _ := setupStrictSplitDBs(t)
+	now := time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)
+	protectedAfter := now.Add(-72 * time.Hour).Unix()
+	require.NoError(t, core.Create(&[]models.APIBillingLog{
+		{RequestID: "old", CreatedAt: protectedAfter - 1}, {RequestID: "exactly-72h", CreatedAt: protectedAfter},
+		{RequestID: "recent", CreatedAt: protectedAfter + 1},
+	}).Error)
+	require.NoError(t, core.Create(&models.Quota{ID: 1, PeriodKind: billing.PeriodInterval, PeriodDurationSeconds: 1}).Error)
+	require.NoError(t, core.Create(&[]models.QuotaUsage{
+		{QuotaID: 1, PeriodStart: protectedAfter - 1}, {QuotaID: 1, PeriodStart: protectedAfter},
+		{QuotaID: 1, PeriodStart: now.Unix()}, {QuotaID: 1, PeriodStart: now.Unix() + 1},
+	}).Error)
+	for _, table := range []string{"api_billing_logs", "quota_usages"} {
+		t.Run(table, func(t *testing.T) {
+			spec, ok := FindCleanupTable("core", table)
+			require.True(t, ok)
+			preview, err := previewBillingCleanup(core.WithContext(t.Context()), spec, now, now)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, preview.ToDelete)
+			batch, err := deleteBillingCleanupBatch(core.WithContext(t.Context()), spec, CleanupTableRequest{Cutoff: now, SnapshotMaxKey: preview.SnapshotMaxKey}, now.Add(time.Hour), 500)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, batch.Deleted)
+			// 客户端传来的截止秒不能放宽后端保护。
+			batch, err = deleteBillingCleanupBatch(core.WithContext(t.Context()), spec, CleanupTableRequest{Cutoff: now, SnapshotMaxKey: "999999:" + strconv.FormatInt(now.Unix(), 10)}, now, 500)
+			require.NoError(t, err)
+			require.Zero(t, batch.Deleted)
+		})
+	}
+}
+
+func TestCleanupQuotaUsageContinuesPastProtectedBatch(t *testing.T) {
+	core, _ := setupStrictSplitDBs(t)
+	cutoff := time.Date(2026, 4, 25, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, core.Create(&[]models.Quota{{ID: 1, PeriodKind: billing.PeriodDaily}, {ID: 2, PeriodKind: billing.PeriodDaily, PeriodTimezone: "invalid"}}).Error)
+	rows := []models.QuotaUsage{{QuotaID: 1, PeriodStart: cutoff.AddDate(0, 0, -1).Unix(), Used: 11}}
+	for i := range 500 {
+		rows = append(rows, models.QuotaUsage{QuotaID: 2, PeriodStart: cutoff.Unix() - int64(i+1), Used: 22})
+	}
+	require.NoError(t, core.CreateInBatches(rows, 100).Error)
+	req := CleanupTableRequest{Database: "core", Table: "quota_usages", Cutoff: cutoff}
+	preview, err := PreviewCleanupTable(t.Context(), core, nil, req)
+	require.NoError(t, err)
+	require.EqualValues(t, 501, preview.Total)
+	require.EqualValues(t, 1, preview.ToDelete)
+	require.NoError(t, core.Create(&models.QuotaUsage{QuotaID: 1, PeriodStart: cutoff.AddDate(0, 0, -10).Unix(), Used: 33}).Error)
+	req.SnapshotMaxKey = preview.SnapshotMaxKey
+	first, err := DeleteCleanupTableBatch(t.Context(), core, nil, req)
+	require.NoError(t, err)
+	require.True(t, first.HasMore)
+	require.Zero(t, first.Deleted)
+	require.NotEqual(t, req.SnapshotMaxKey, first.NextSnapshotMaxKey)
+	req.SnapshotMaxKey = first.NextSnapshotMaxKey
+	second, err := DeleteCleanupTableBatch(t.Context(), core, nil, req)
+	require.NoError(t, err)
+	require.Equal(t, CleanupBatchResult{Deleted: 1}, second)
+	var counts []int64
+	require.NoError(t, core.Model(&models.QuotaUsage{}).Select("count(*)").Group("used").Order("used").Scan(&counts).Error)
+	require.Equal(t, []int64{500, 1}, counts)
 }
 
 func TestDeleteBillingLogsBeforeBatchUsesStrictKeysetWithoutCount(t *testing.T) {
@@ -376,6 +531,9 @@ func TestDeleteCleanupTableBatchAllTablesKeepCutoffAndSnapshotBoundaries(t *test
 	core, logDB := setupStrictSplitDBs(t)
 	cutoff := time.Date(2026, 7, 20, 1, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
 	for _, spec := range cleanupTableRegistry {
+		if spec.Policy != CleanupTablePolicyPlain {
+			continue // 非数字主键类别由各自的清理测试覆盖。
+		}
 		t.Run(cleanupTableKey(spec.Database, spec.Name), func(t *testing.T) {
 			db := logDB
 			if spec.Database == "core" {

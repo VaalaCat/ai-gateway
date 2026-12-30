@@ -64,6 +64,7 @@ func mustDay(date string) int { value, _ := time.Parse("2006-01-02", date); retu
 func setupBillingStatsQuery(t *testing.T) (*adminStatsQuery, *gorm.DB) {
 	t.Helper()
 	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}))
 	ctx := NewContext(&testApp{db: db, logDB: db, layoutMode: app.DatabaseLayoutLegacySingle})
 	return NewAdminQuery(ctx).Stats().(*adminStatsQuery), db
 }
@@ -1041,6 +1042,9 @@ func TestDashboardKpis_UserCase(t *testing.T) {
 		ID: 1, Username: "alice", Password: "x", Role: 1, Status: 1,
 		Quota: 1000, UsedQuota: 200,
 	}).Error)
+	require.NoError(t, db.AutoMigrate(&models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}))
+	_, err := NewAdminMutation(ctx).Billing().EnsureWallet(1, 1200, 200)
+	require.NoError(t, err)
 	ts := time.Date(2026, 5, 20, 13, 30, 0, 0, time.UTC).Unix()
 	require.NoError(t, db.Select("*").Create(&models.UsageLog{
 		UserID: 1, ChannelID: 5, ModelName: "gpt-4o", AgentID: "cn-1",

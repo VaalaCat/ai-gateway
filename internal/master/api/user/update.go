@@ -90,7 +90,6 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.User, error)
 		return models.User{}, api.InternalError("update user failed", err)
 	}
 	user.Password = ""
-
 	groupChanged := normalizedUserGroupID(oldGroupID) != normalizedUserGroupID(user.GroupID)
 	if groupChanged && h.Bus != nil {
 		if err := events.Publish(c.RequestContext(), h.Bus, events.UserSyncUpdateTopic,
@@ -104,6 +103,11 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.User, error)
 		}
 	}
 
+	balances, err := q.Billing().WalletBalances([]uint{user.ID})
+	if err != nil {
+		return models.User{}, api.InternalError("get wallet failed", err)
+	}
+	user.Quota, user.UsedQuota = balances[user.ID].Remaining, balances[user.ID].Used
 	return *user, nil
 }
 

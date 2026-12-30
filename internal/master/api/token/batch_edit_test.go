@@ -92,14 +92,6 @@ func TestTokenBatchEditRejectedRequestsDoNotWriteOrPublish(t *testing.T) {
 			wantStatus:  http.StatusNotFound,
 			wantMessage: "one or more tokens not found: requested 2, found 1",
 		},
-		{
-			name:        "余额为负不能启用令牌",
-			userIDs:     []uint{1, 1},
-			status:      consts.StatusDisabled,
-			fields:      map[string]any{"status": consts.StatusEnabled},
-			wantStatus:  http.StatusBadRequest,
-			wantMessage: "insufficient balance, cannot enable token",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 创建余额为负的普通用户和待修改的令牌。
@@ -127,6 +119,20 @@ func TestTokenBatchEditRejectedRequestsDoNotWriteOrPublish(t *testing.T) {
 			require.Equal(t, tokens, persisted)
 			require.Empty(t, published)
 		})
+	}
+}
+
+func TestTokenBatchEditEnableWithDebt(t *testing.T) {
+	h, ctx, db := setupTokenUpdateTest(t)
+	seedUserQuota(t, db, 1, -1)
+	tokens := seedTokenBatchEdit(t, db, consts.StatusDisabled, 1, 1)
+	setScope(ctx, false, 1)
+	_, err := h.BatchEdit(ctx, BatchEditRequest{IDs: []uint{tokens[0].ID, tokens[1].ID}, Fields: map[string]any{"status": consts.StatusEnabled}})
+	require.NoError(t, err)
+	for _, token := range tokens {
+		var got models.Token
+		require.NoError(t, db.First(&got, token.ID).Error)
+		require.Equal(t, consts.StatusEnabled, got.Status)
 	}
 }
 

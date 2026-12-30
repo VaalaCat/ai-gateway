@@ -31,9 +31,14 @@ type FetchRegistry struct {
 // cipher 用于 private_channel 拉取时解密 key；可为 nil（仅在 BYOK 未配置的早期/测试场景），
 // 此时 private channel handler 在被调用时返回 error。
 func NewFetchRegistry(cipher *byokcrypto.Cipher) *FetchRegistry {
+	// 1. 注册默认的实体读取处理器。
+	return newFetchRegistry(cipher, budgetLoader{})
+}
+
+func newFetchRegistry(cipher *byokcrypto.Cipher, budget budgetLoader) *FetchRegistry {
 	r := &FetchRegistry{handlers: map[string]FetchHandler{}}
-	r.Register(events.EntityToken, tokenFetchHandler{})
-	r.Register(events.EntityUser, userFetchHandler{})
+	r.Register(events.EntityToken, tokenFetchHandler{budget: budget})
+	r.Register(events.EntityUser, userFetchHandler{budget: budget})
 	r.Register(events.EntityUserRoutings, userRoutingsFetchHandler{})
 	r.Register(events.EntityTokenRoutings, tokenRoutingsFetchHandler{})
 	r.Register(events.EntityPrivateChannel, &privateChannelsVisibleFetchHandler{cipher: cipher})

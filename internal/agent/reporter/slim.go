@@ -264,6 +264,7 @@ func applyDegrade(e *protocol.UsageLogEntry, level int) {
 }
 
 func applyUsageDegrade(usage *protocol.ReportedUsage, level int) {
+	// 1. 只裁剪日志附加资料，保留入口时间、身份和发送事实。
 	if usage == nil || level < DegradeStripTrace {
 		return
 	}

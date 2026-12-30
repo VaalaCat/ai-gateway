@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/VaalaCat/ai-gateway/internal/models"
 )
 
 func Decode[T any](r io.Reader, expected Kind) (Envelope[T], error) {
@@ -42,10 +44,39 @@ func decodeChannelImport[To any](r io.Reader, target Kind) (Envelope[To], error)
 	source := metadata.Kind
 	switch source {
 	case KindAdminChannels:
-		envelope, err := decodeEnvelope[AdminChannel](data, source)
+		// 旧限额只在导入时读取，导出仍用 AdminChannel。
+		type storedChannel struct {
+			AdminChannel
+			Limit *models.ChannelLimit `json:"limit"`
+		}
+		old, err := decodeEnvelope[storedChannel](data, source)
 		if err != nil {
 			return Envelope[To]{}, err
 		}
+		channels := make([]AdminChannel, 0, len(old.Channels))
+		for i, entry := range old.Channels {
+			channel := entry.AdminChannel
+			if target == KindAdminChannels && entry.Limit != nil {
+				if err := entry.Limit.Validate(); err != nil {
+					return Envelope[To]{}, NewError("invalid_channel_file", fmt.Errorf("channel %d: %w", i+1, err))
+				}
+				if channel.DisableAt == 0 {
+					channel.DisableAt = entry.Limit.DisableAt
+				}
+				for _, rule := range entry.Limit.Rules {
+					if rule.Window == models.LimitWindowRollingDays {
+						return Envelope[To]{}, NewError("legacy_rolling_quota", fmt.Errorf("channel %d (%s): reconfigure the %d-day rolling quota (limit %d) manually before importing", i+1, channel.Name, rule.Days, rule.Threshold))
+					}
+					spec, ok := rule.QuotaSpec()
+					if !ok {
+						return Envelope[To]{}, NewError("invalid_channel_file", fmt.Errorf("channel %d: invalid legacy quota", i+1))
+					}
+					channel.Quotas = append(channel.Quotas, spec)
+				}
+			}
+			channels = append(channels, channel)
+		}
+		envelope := Envelope[AdminChannel]{SchemaVersion: old.SchemaVersion, Kind: old.Kind, ExportedAt: old.ExportedAt, Channels: channels}
 		return projectEnvelope[AdminChannel, To](envelope, target)
 	case KindBYOKChannels:
 		envelope, err := decodeEnvelope[BYOKChannel](data, source)

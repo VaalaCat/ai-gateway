@@ -87,6 +87,9 @@ export function ObservabilityHeader({
     <div className="flex flex-col gap-3">
       {showPageHeader ? <PageHeader title={title} description={subtitle} actions={headerActions} /> : null}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-end">
+        {!showPageHeader && headerActions && (
+          <div className="flex flex-wrap items-center gap-2 lg:mr-auto">{headerActions}</div>
+        )}
         <div className="grid w-full grid-cols-[1fr_auto] items-center gap-2 sm:flex sm:w-auto sm:flex-wrap sm:justify-end">
           {showGranularity ? (
             <Tabs value={range.gran} onValueChange={handleGranChange}>

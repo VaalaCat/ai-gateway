@@ -26,6 +26,7 @@ import { copyTextWithFeedback } from "@/lib/utils/clipboard";
 import { formatMoneyCompact } from "@/lib/utils/format";
 import { TraceCaptureDisplay } from "./trace-capture-display";
 import { APILogTokenIdentity } from "./token-identity";
+import { FundingSourceLogValue } from "@/components/billing/funding-source-logs";
 
 function DetailItem({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -136,11 +137,14 @@ function APIRequestTraceDetails({ requestID, scope }: { requestID: string; scope
 export function APIRequestDetails({
   request,
   showInternal = true,
+  onSelectSource,
 }: {
   request: APIRequestLog;
   showInternal?: boolean;
+  onSelectSource?: (id: number, userId?: number) => void;
 }) {
   const t = useTranslations("apiLogs");
+  const tb = useTranslations("budget");
   const dispatch = !request.provider_dispatch_known
     ? t("unknown")
     : request.provider_dispatched
@@ -233,6 +237,9 @@ export function APIRequestDetails({
           </DetailItem>
           <DetailItem label={t("unitPrice")}>{formatMoneyCompact(request.unit_price)}</DetailItem>
           <DetailItem label={t("totalCost")}>{formatMoneyCompact(request.total_cost)}</DetailItem>
+          <DetailItem label={tb("fundingSource")}>
+            <FundingSourceLogValue source={request} onSelect={onSelectSource && ((id) => onSelectSource(id, request.user_id))} />
+          </DetailItem>
         </div>
       </section>
 

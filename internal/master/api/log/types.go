@@ -15,6 +15,8 @@ type ListRequest struct {
 	api.PaginationQuery
 	listfilter.TimeWindowQuery
 	UserID           string `form:"user_id"`
+	FundingSourceID  *uint  `form:"funding_source_id" binding:"omitempty,gt=0,lte=9223372036854775807"`
+	PlanID           *uint  `form:"plan_id" binding:"omitempty,gt=0,lte=9223372036854775807"`
 	TokenID          string `form:"token_id"`
 	ChannelID        string `form:"channel_id"`
 	ModelName        string `form:"model_name"`

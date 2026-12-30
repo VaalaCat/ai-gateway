@@ -33,21 +33,31 @@ func NewRefresherWithLifecycle[K comparable, V any](load Loader[K, V], cfg func(
 // in-flight 标记一直持有到 handler 回调返回:同 key 的并发触发在整个
 // load + handler 期间被丢弃(去重窗口覆盖全程,设计如此)。
 func (r *Refresher[K, V]) TriggerRefresh(key K, handler func(RefreshOutcome, V)) {
+	r.tryRefresh(key, handler)
+}
+
+func (r *Refresher[K, V]) tryRefresh(key K, handler func(RefreshOutcome, V)) bool {
 	if _, busy := r.inflight.LoadOrStore(key, struct{}{}); busy {
-		return
+		return false
 	}
 	if !r.lifecycle.GoRefresh(func(ctx context.Context) {
 		defer r.inflight.Delete(key)
+		delivered := false
 		defer func() {
-			// 后台尽力刷新:handler/loader 万一 panic 不应拖垮进程;
-			// 本轮放弃,下次访问陈旧条目时会再次触发。
-			_ = recover()
+			// 1. 加载中止时按不可用结算本轮刷新。
+			if recover() != nil && !delivered {
+				var zero V
+				handler(RefreshUnavailable, zero)
+			}
 		}()
 		o, v := r.runOnce(ctx, key)
+		delivered = true
 		handler(o, v)
 	}) {
 		r.inflight.Delete(key)
+		return false
 	}
+	return true
 }
 
 // runOnce 同步执行一次带重试的刷新,返回三态结果。

@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import { buildCleanupCategoryRows, cleanupCategories } from "./system-cleanup";
 
 describe("system cleanup categories", () => {
-  it("defines exactly five ordered historical-data categories", () => {
+  it("keeps the two protected billing categories separate", () => {
     expect(cleanupCategories.map((item) => item.id)).toEqual([
       "requestLogs",
       "requestTraces",
       "observability",
       "billingFacts",
+      "apiBillingFacts",
+      "historicalQuotaUsage",
       "billingAggregates",
     ]);
     expect(cleanupCategories.map((item) => [item.id, item.tables])).toEqual([
@@ -24,6 +26,8 @@ describe("system cleanup categories", () => {
       ["billingFacts", [
         { database: "core", table: "billing_logs" },
       ]],
+      ["apiBillingFacts", [{ database: "core", table: "api_billing_logs" }]],
+      ["historicalQuotaUsage", [{ database: "core", table: "quota_usages" }]],
       ["billingAggregates", [
         { database: "log", table: "token_daily_billings" },
         { database: "log", table: "channel_daily_billings" },
@@ -32,7 +36,7 @@ describe("system cleanup categories", () => {
     const keys = cleanupCategories.flatMap((item) =>
       item.tables.map((table) => `${table.database}:${table.table}`),
     );
-    expect(new Set(keys).size).toBe(11);
+    expect(new Set(keys).size).toBe(13);
     expect(cleanupCategories.find((item) => item.id === "billingFacts")?.tables).toEqual([
       { database: "core", table: "billing_logs" },
     ]);
@@ -54,7 +58,7 @@ describe("system cleanup categories", () => {
       { database: "core", name: "users", count: 999 },
     ]);
 
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(7);
     expect(rows.find((row) => row.id === "requestLogs")?.count).toBe(9);
     expect(rows.find((row) => row.id === "billingFacts")?.count).toBe(0);
   });

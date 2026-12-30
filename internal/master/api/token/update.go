@@ -86,11 +86,6 @@ func (h *Handler) Update(c *app.Context, req UpdateRequest) (models.Token, error
 			allowed["byok_only"] = v
 		}
 		if v, ok := updates["status"]; ok {
-			if api.StatusEqualsEnabled(v) && existing.Status != consts.StatusEnabled {
-				if err := validateTokenOwnerBalance(q.User(), existing.UserID); err != nil {
-					return models.Token{}, err
-				}
-			}
 			allowed["status"] = v
 		}
 		updates = allowed

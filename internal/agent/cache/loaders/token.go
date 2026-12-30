@@ -20,13 +20,18 @@ import (
 
 // TokenLoader 通过 sync.fetchEntity 拉取 token，同时 warm 关联的 user。
 type TokenLoader struct {
-	Client        app.WSClient                                        // RPC 通道
-	Users         entitycache.EntityCache[uint, *protocol.SyncedUser] // 关联 user 缓存（用于 warm）
-	TokenRoutings entitycache.EntityCache[uint, *protocol.TokenRoutingMap]
+	Client         app.WSClient                                        // RPC 通道
+	Users          entitycache.EntityCache[uint, *protocol.SyncedUser] // 关联 user 缓存（用于 warm）
+	TokenRoutings  entitycache.EntityCache[uint, *protocol.TokenRoutingMap]
+	BudgetReceiver func() func(protocol.BudgetData)
 }
 
 // Load 实现 entitycache.Loader[string, *models.Token]。
 func (l *TokenLoader) Load(ctx context.Context, key string) (*models.Token, error) {
+	var receiveBudget func(protocol.BudgetData)
+	if l.BudgetReceiver != nil {
+		receiveBudget = l.BudgetReceiver()
+	}
 	resp, err := fetchEntity(ctx, l.Client, events.EntityToken, key)
 	if err != nil {
 		return nil, err
@@ -38,7 +43,7 @@ func (l *TokenLoader) Load(ctx context.Context, key string) (*models.Token, erro
 	if err := json.Unmarshal(resp.Data, &token); err != nil {
 		return nil, err
 	}
-	l.warmSide(token.ID, resp.Side)
+	l.warmSide(token.ID, resp.Side, receiveBudget)
 	return &token, nil
 }
 
@@ -47,6 +52,7 @@ func (l *TokenLoader) Load(ctx context.Context, key string) (*models.Token, erro
 func (l *TokenLoader) warmSide(
 	tokenID uint,
 	side json.RawMessage,
+	receiveBudget func(protocol.BudgetData),
 ) {
 	if len(side) == 0 {
 		return
@@ -58,6 +64,9 @@ func (l *TokenLoader) warmSide(
 		}
 		if l.TokenRoutings != nil && versioned.TokenRoutings != nil && tokenID > 0 {
 			l.TokenRoutings.Set(tokenID, versioned.TokenRoutings)
+		}
+		if receiveBudget != nil && versioned.Budget != nil {
+			receiveBudget(*versioned.Budget)
 		}
 		return
 	}

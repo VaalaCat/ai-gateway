@@ -1,6 +1,9 @@
 package jsonrpc
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 const Version = "2.0"
 
@@ -21,6 +24,12 @@ type Response struct {
 type Error struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+// Error 格式化远端返回的 RPC 错误。
+func (e *Error) Error() string {
+	// 1. 保留远端错误码和消息。
+	return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
 }
 
 const (

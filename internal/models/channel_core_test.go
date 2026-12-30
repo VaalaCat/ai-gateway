@@ -133,14 +133,12 @@ func TestChannelDisableStateRoundTrip(t *testing.T) {
 			AutoBanState:    datatypes.NewJSONType(state),
 			AutoBanRevision: 7,
 		},
-		LimitState: datatypes.NewJSONType(state),
 	}
 	require.NoError(t, db.Create(&ch).Error)
 
 	var got Channel
 	require.NoError(t, db.First(&got, ch.ID).Error)
 	require.Equal(t, state, got.AutoBanState.Data())
-	require.Equal(t, state, got.LimitState.Data())
 	require.Equal(t, uint64(7), got.AutoBanRevision)
 }
 
@@ -152,7 +150,7 @@ func TestChannelDisableStateReadsLegacyLimitStateJSON(t *testing.T) {
 	ch := Channel{}
 	require.NoError(t, db.Create(&ch).Error)
 	legacy := `{"tripped":true,"reason":"cost/daily","auto_recover":true,"tripped_at":456}`
-	require.NoError(t, db.Model(&Channel{}).Where("id = ?", ch.ID).Update("limit_state", legacy).Error)
+	require.NoError(t, db.Table("channels").Where("id = ?", ch.ID).UpdateColumn("limit_state", legacy).Error)
 
 	var got Channel
 	require.NoError(t, db.First(&got, ch.ID).Error)

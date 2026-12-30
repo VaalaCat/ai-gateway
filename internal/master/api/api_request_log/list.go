@@ -85,7 +85,7 @@ func requestIDs(rows []models.APIRequestLog) []string {
 func portalListFilter(req PortalListRequest, userID uint) (dao.APIRequestLogFilter, error) {
 	filter, err := listFilter(ListRequest{
 		PaginationQuery: req.PaginationQuery, TimeWindowQuery: req.TimeWindowQuery,
-		TokenID: req.TokenID, StatusCode: req.StatusCode, RequestID: req.RequestID,
+		TokenID: req.TokenID, StatusCode: req.StatusCode, RequestID: req.RequestID, FundingSourceID: req.FundingSourceID,
 	})
 	if err != nil {
 		return dao.APIRequestLogFilter{}, err
@@ -102,6 +102,7 @@ func listFilter(req ListRequest) (dao.APIRequestLogFilter, error) {
 	filter := dao.APIRequestLogFilter{
 		TimeWindow: window, APIServiceID: req.APIServiceID, APIRouteID: req.APIRouteID,
 		APIUpstreamID: req.APIUpstreamID, RequestID: req.RequestID,
+		FundingSourceID: req.FundingSourceID, PlanID: req.PlanID,
 	}
 	if req.UserID != "" {
 		value, err := parsePositiveUint(req.UserID, "user_id")

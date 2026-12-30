@@ -35,6 +35,8 @@ type Config[K comparable, V any] struct {
 	// 非 nil 且 Loader 非 nil 时启用 stale-while-revalidate + detached 冷 miss。
 	// nil 时退化为原行为(冷 miss 沿用调用方 ctx,不做后台刷新)。
 	Refresh func() RefreshConfig
+	// PublishRefresh 可为后台刷新增加发布检查。
+	PublishRefresh func(previous, next V, missing bool, publish func())
 
 	Lifecycle *Lifecycle
 }
@@ -79,11 +81,13 @@ type LRUCache[K comparable, V any] struct {
 	loadFlights   map[K]*loadFlight[V]
 	loadLimit     int
 	mutations     map[K]uint64
+	refreshLoads  map[K]bool
 	mutationEpoch uint64
 
-	refresher  *Refresher[K, V]
-	refreshCfg func() RefreshConfig
-	lifecycle  *Lifecycle
+	refresher      *Refresher[K, V]
+	refreshCfg     func() RefreshConfig
+	publishRefresh func(previous, next V, missing bool, publish func())
+	lifecycle      *Lifecycle
 }
 
 // NewLRUCache 构造 LRUCache。Capacity <= 0 返回错误（fail-fast）。
@@ -102,14 +106,16 @@ func NewLRUCache[K comparable, V any](cfg Config[K, V]) (*LRUCache[K, V], error)
 		loadLimit = cfg.Capacity
 	}
 	c := &LRUCache[K, V]{
-		cap:         cfg.Capacity,
-		loader:      cfg.Loader,
-		negativeTTL: cfg.NegativeTTL,
-		now:         cfg.Now,
-		lifecycle:   cfg.Lifecycle,
-		loadFlights: make(map[K]*loadFlight[V]),
-		loadLimit:   loadLimit,
-		mutations:   make(map[K]uint64),
+		cap:            cfg.Capacity,
+		loader:         cfg.Loader,
+		negativeTTL:    cfg.NegativeTTL,
+		now:            cfg.Now,
+		lifecycle:      cfg.Lifecycle,
+		publishRefresh: cfg.PublishRefresh,
+		loadFlights:    make(map[K]*loadFlight[V]),
+		loadLimit:      loadLimit,
+		mutations:      make(map[K]uint64),
+		refreshLoads:   make(map[K]bool),
 	}
 	if c.lifecycle == nil {
 		c.lifecycle = NewLifecycle()
@@ -287,7 +293,16 @@ func (c *LRUCache[K, V]) maybeRefresh(key K, loadedAt int64) {
 		return
 	}
 	if c.now().UnixNano()-loadedAt > int64(after) {
-		c.refresher.TriggerRefresh(key, c.onRefresh(key))
+		c.loadMu.Lock()
+		defer c.loadMu.Unlock()
+		current, present := c.cache.Peek(key)
+		if _, refreshing := c.refreshLoads[key]; refreshing || !present || current.missing || current.loadedAt != loadedAt {
+			return
+		}
+		c.refreshLoads[key] = true
+		if !c.refresher.tryRefresh(key, c.onRefresh(key)) {
+			delete(c.refreshLoads, key)
+		}
 	}
 }
 
@@ -295,13 +310,30 @@ func (c *LRUCache[K, V]) maybeRefresh(key K, loadedAt int64) {
 // Gone 逐出(revocation)、Unavailable 保留旧值(绝不逐出)。
 func (c *LRUCache[K, V]) onRefresh(key K) func(RefreshOutcome, V) {
 	return func(o RefreshOutcome, v V) {
-		switch o {
-		case RefreshOK:
-			c.Apply(ActionSet, key, v) // 仅更新仍在的条目,不复活已删的
-		case RefreshGone:
-			c.Delete(key)
-		case RefreshUnavailable:
-			// 保留旧值
+		c.loadMu.Lock()
+		defer c.loadMu.Unlock()
+		valid := c.refreshLoads[key]
+		delete(c.refreshLoads, key)
+		current, present := c.cache.Peek(key)
+		if !valid || !present || current.missing {
+			return
+		}
+		if o == RefreshUnavailable {
+			return
+		}
+		publish := func() {
+			if o == RefreshGone {
+				c.invalidateLoadLocked(key)
+				c.cache.Remove(key)
+				c.storeNegative(key)
+			} else {
+				c.store(key, v)
+			}
+		}
+		if c.publishRefresh != nil {
+			c.publishRefresh(current.value, v, o == RefreshGone, publish)
+		} else {
+			publish()
 		}
 	}
 }
@@ -346,6 +378,9 @@ func (c *LRUCache[K, V]) storeNegative(key K) {
 func (c *LRUCache[K, V]) Apply(action Action, key K, value V) {
 	switch action {
 	case ActionSet:
+		c.loadMu.Lock()
+		defer c.loadMu.Unlock()
+		c.invalidateLoadLocked(key)
 		if c.cache.Contains(key) {
 			c.store(key, value)
 		}
@@ -356,6 +391,9 @@ func (c *LRUCache[K, V]) Apply(action Action, key K, value V) {
 
 // Set 直接写入（覆盖负缓存）。
 func (c *LRUCache[K, V]) Set(key K, value V) {
+	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
+	c.invalidateLoadLocked(key)
 	c.store(key, value)
 }
 
@@ -363,14 +401,31 @@ func (c *LRUCache[K, V]) Set(key K, value V) {
 func (c *LRUCache[K, V]) Delete(key K) {
 	c.invalidations.Add(1)
 	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
+	c.invalidateLoadLocked(key)
+	c.cache.Remove(key)
+}
+
+// SetMissing 写入已确认不存在的条目。
+func (c *LRUCache[K, V]) SetMissing(key K) {
+	// 1. 废弃该键的在途加载，再将现有条目改为负缓存。
+	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
+	c.invalidateLoadLocked(key)
+	c.cache.Remove(key)
+	c.storeNegative(key)
+}
+
+func (c *LRUCache[K, V]) invalidateLoadLocked(key K) {
 	if c.loadFlights[key] != nil {
 		c.mutations[key]++
 	} else {
 		delete(c.mutations, key)
 	}
+	if _, refreshing := c.refreshLoads[key]; refreshing {
+		c.refreshLoads[key] = false
+	}
 	c.mutationEpoch++
-	c.cache.Remove(key)
-	c.loadMu.Unlock()
 }
 
 // Clear purges positive and negative entries and invalidates every active
@@ -378,6 +433,21 @@ func (c *LRUCache[K, V]) Delete(key K) {
 // bounded by MaxConcurrentLoads and is removed when each flight completes.
 func (c *LRUCache[K, V]) Clear() {
 	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
+	c.fenceLoadsLocked()
+	c.invalidations.Add(int64(c.cache.Len()))
+	c.cache.Purge()
+}
+
+// FenceLoads 作废冷加载和后台刷新，保留缓存内现有条目。
+func (c *LRUCache[K, V]) FenceLoads() {
+	// 1. 作废当前记录的全部在途加载。
+	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
+	c.fenceLoadsLocked()
+}
+
+func (c *LRUCache[K, V]) fenceLoadsLocked() {
 	// behavior change: session-wide invalidation also fences token side warms.
 	c.mutationEpoch++
 	nextMutations := make(map[K]uint64, len(c.loadFlights))
@@ -385,9 +455,9 @@ func (c *LRUCache[K, V]) Clear() {
 		nextMutations[key] = flight.mutationGeneration + 1
 	}
 	c.mutations = nextMutations
-	c.invalidations.Add(int64(c.cache.Len()))
-	c.cache.Purge()
-	c.loadMu.Unlock()
+	for key := range c.refreshLoads {
+		c.refreshLoads[key] = false
+	}
 }
 
 func (c *LRUCache[K, V]) MutationEpoch() uint64 {

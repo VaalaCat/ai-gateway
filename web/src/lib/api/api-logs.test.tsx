@@ -25,14 +25,14 @@ describe("generic API log hooks", () => {
     apiGet.mockResolvedValueOnce({ data: [], total: 0, page: 1, page_size: 20 });
     const { result } = renderHook(() => useAPIRequestLogs({ page: 3, page_size: 50, user_id: 5, api_service_id: 7, api_route_id: 9, api_upstream_id: 11, token_id: 12, status_code: 502, request_id: "req-1", start: 1_000, end: 2_000 }), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(apiGet).toHaveBeenCalledWith("/admin/api-request-logs?page=3&page_size=50&user_id=5&api_service_id=7&api_route_id=9&api_upstream_id=11&token_id=12&status_code=502&request_id=req-1&start=1000&end=2000");
+    expect(apiGet).toHaveBeenCalledWith("/admin/api-request-logs?page=3&page_size=50&user_id=5&api_service_id=7&api_route_id=9&api_upstream_id=11&token_id=12&status_code=502&request_id=req-1&start=1000&end=2000", expect.objectContaining({ signal: expect.any(AbortSignal) }));
   });
 
   it("preserves status zero and a zero start boundary in the log query", async () => {
     apiGet.mockResolvedValueOnce({ data: [], total: 0, page: 1, page_size: 20 });
     const { result } = renderHook(() => useAPIRequestLogs({ status_code: 0, start: 0, end: 1 }), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(apiGet).toHaveBeenCalledWith("/admin/api-request-logs?status_code=0&start=0&end=1");
+    expect(apiGet).toHaveBeenCalledWith("/admin/api-request-logs?status_code=0&start=0&end=1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
   });
 
   it("does not request logs while the caller disables the capability gate", () => {
@@ -62,7 +62,7 @@ describe("generic API log hooks", () => {
       .mockResolvedValueOnce({ id: 31, request_id: "mine", created_at: 1_001 });
     const logs = renderHook(() => useAPIRequestLogs({ request_id: "mine" }, "portal"), { wrapper });
     await waitFor(() => expect(logs.result.current.isSuccess).toBe(true));
-    expect(apiGet).toHaveBeenNthCalledWith(1, "/api-request-logs?request_id=mine");
+    expect(apiGet).toHaveBeenNthCalledWith(1, "/api-request-logs?request_id=mine", expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     const trace = renderHook(() => useAPIRequestTrace("mine", "portal"), { wrapper });
     await waitFor(() => expect(trace.result.current.isSuccess).toBe(true));

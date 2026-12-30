@@ -5,6 +5,8 @@ export type CleanupCategoryID =
   | "requestTraces"
   | "observability"
   | "billingFacts"
+  | "apiBillingFacts"
+  | "historicalQuotaUsage"
   | "billingAggregates";
 
 export interface CleanupCategory {
@@ -39,6 +41,14 @@ export const cleanupCategories: readonly CleanupCategory[] = [
   {
     id: "billingFacts",
     tables: [{ database: "core", table: "billing_logs" }],
+  },
+  {
+    id: "apiBillingFacts",
+    tables: [{ database: "core", table: "api_billing_logs" }],
+  },
+  {
+    id: "historicalQuotaUsage",
+    tables: [{ database: "core", table: "quota_usages" }],
   },
   {
     id: "billingAggregates",

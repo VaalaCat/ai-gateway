@@ -91,7 +91,7 @@ type bootstrapColumn struct {
 
 func bootstrapTableCopiers() []bootstrapTableCopier {
 	return []bootstrapTableCopier{
-		bootstrapUintCopier[models.User]("users"), bootstrapUintCopier[models.Token]("tokens"),
+		bootstrapUsersCopier(), bootstrapUintCopier[models.Token]("tokens"),
 		bootstrapUintCopier[models.Channel]("channels"), bootstrapUintCopier[models.ModelConfig]("model_configs"),
 		bootstrapUintCopier[models.Agent]("agents"), bootstrapUintCopier[models.EnrollmentToken]("enrollment_tokens"),
 		bootstrapStringCopier[models.Setting]("settings", "key"), bootstrapUintCopier[models.AgentRoute]("agent_routes"),
@@ -106,6 +106,27 @@ func bootstrapTableCopiers() []bootstrapTableCopier {
 		bootstrapCompositeCopier("announcement_groups", "announcement_id", "group_id"),
 		bootstrapCompositeCopier("announcement_seens", "user_id", "announcement_id"),
 	}
+}
+
+// bootstrapUsersCopier 保留旧单库的余额列供启动时的一次性钱包迁移。
+func bootstrapUsersCopier() bootstrapTableCopier {
+	copier := bootstrapUintCopier[models.User]("users")
+	copyUsers := copier.copyAll
+	copier.copyAll = func(ctx context.Context, source, target *gorm.DB) (int64, error) {
+		// 1. 只在确有两列旧余额的库拆分时给目标表补列。
+		legacy := &legacyWalletBalance{}
+		if source.Migrator().HasColumn(legacy, "Quota") && source.Migrator().HasColumn(legacy, "UsedQuota") {
+			for _, field := range []string{"Quota", "UsedQuota"} {
+				if !target.Migrator().HasColumn(legacy, field) {
+					if err := target.WithContext(ctx).Migrator().AddColumn(legacy, field); err != nil {
+						return 0, err
+					}
+				}
+			}
+		}
+		return copyUsers(ctx, source, target)
+	}
+	return copier
 }
 
 func bootstrapUintCopier[T any](name string) bootstrapTableCopier {

@@ -170,7 +170,7 @@ const BYOK_PERSISTED_FIELDS = [
 // BYOK 隐藏字段：不持久化、表单中不渲染编辑入口。
 const HIDDEN_FIELDS = [
   "public_display_name", "proxy_url", "header_override", "use_legacy_adaptor", "price_ratio", "free",
-  "disable_keepalive", "resilience", "limit",
+  "disable_keepalive", "resilience", "disable_at", "quotas",
 ] as const satisfies ReadonlyArray<keyof ChannelForm>;
 
 const HIDDEN: ReadonlySet<keyof ChannelForm> = new Set(HIDDEN_FIELDS);

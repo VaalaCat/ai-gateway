@@ -2,9 +2,11 @@ package plan
 
 import (
 	"context"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/relay/state"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
+	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 )
 
 type DropCode int
@@ -23,6 +25,8 @@ type FilterContext struct {
 	RequestContext    context.Context
 	RealModel         string
 	RequireQuotaFacts bool
+	Budget            protocol.BudgetData
+	StartedAt         time.Time
 }
 
 func (fctx *FilterContext) candidateStore() app.Store {

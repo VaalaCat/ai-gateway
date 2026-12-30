@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { APICatalogRoute, APICatalogService } from "@/lib/api/api-access";
 import { renderWithQueryClient } from "@/test/render";
 
-import APICatalogPage, { useBrowserOrigin } from "./page";
+import APICatalogPage from "./page";
+import { useBrowserOrigin } from "./use-browser-origin";
 
 const navigation = vi.hoisted(() => {
   let query = "";

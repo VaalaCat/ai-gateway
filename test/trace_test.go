@@ -10,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
+	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/models"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTrace_500Error(t *testing.T) {
@@ -23,6 +26,14 @@ func TestTrace_500Error(t *testing.T) {
 	defer mockUpstream.Close()
 
 	userID := env.CreateUserWithQuota("trace500user", 100000)
+	dbCtx := dao.NewContext(env.Srv.App)
+	mutation := dao.NewAdminMutation(dbCtx).Billing()
+	var quotas []billing.Quota
+	for _, metric := range []billing.Metric{billing.MetricCalls, billing.MetricTokens} {
+		quota := billing.Quota{OwnerType: billing.OwnerUser, OwnerID: userID, QuotaSpec: billing.QuotaSpec{Metric: metric, Limit: 10, Period: billing.Period{Kind: billing.PeriodLifetime}}}
+		require.NoError(t, mutation.CreateQuota(&quota))
+		quotas = append(quotas, quota)
+	}
 	env.CreateChannel("err500-ch", 1, "sk-secret-key-for-500-test", mockUpstream.URL, "gpt-4o")
 	env.CreateModelConfig("gpt-4o")
 	apiKey := createTraceToken(t, env, userID, "trace500-token", true, models.TokenTraceModeHeaders, false)
@@ -48,6 +59,15 @@ func TestTrace_500Error(t *testing.T) {
 	if usageLog.TotalCost != 0 {
 		t.Errorf("expected total_cost=0 for failed request, got %d", usageLog.TotalCost)
 	}
+	require.Zero(t, usageLog.PromptTokens)
+	require.Zero(t, usageLog.CompletionTokens)
+	query := dao.NewAdminQuery(dbCtx).Billing()
+	balances, err := query.WalletBalances([]uint{userID})
+	require.NoError(t, err)
+	require.Equal(t, dao.WalletBalance{Remaining: 100000}, balances[userID])
+	usages, err := query.LoadQuotaUsages([]billing.QuotaUsageKey{{QuotaID: quotas[0].ID}, {QuotaID: quotas[1].ID}})
+	require.NoError(t, err)
+	require.Equal(t, []billing.QuotaUsage{{QuotaID: quotas[0].ID, Metric: billing.MetricCalls, Used: 1}}, usages)
 
 	// behavior change: none; failed attempts intentionally override headers mode to full.
 	// Verify trace record created

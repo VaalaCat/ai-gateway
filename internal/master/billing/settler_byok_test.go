@@ -180,6 +180,13 @@ func TestSettleOne_AdminPath_Unchanged(t *testing.T) {
 // getByokUserQuota reads user.quota from DB.
 func getByokUserQuota(t *testing.T, db *gorm.DB, userID uint) int64 {
 	t.Helper()
+	balances, err := dao.NewAdminQuery(dao.NewContext(&testAppProvider{db: db})).Billing().WalletBalances([]uint{userID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if balance, ok := balances[userID]; ok {
+		return balance.Remaining
+	}
 	var u models.User
 	if err := db.First(&u, userID).Error; err != nil {
 		t.Fatal(err)
@@ -187,36 +194,9 @@ func getByokUserQuota(t *testing.T, db *gorm.DB, userID uint) int64 {
 	return u.Quota
 }
 
-// TestApplyByokBillingMode_ServiceFeeTotalClosed verifies that in service_fee
-// mode the returned total_cost is the sum of the per-bucket adjusted costs
-// (each truncated independently), not a separately-truncated discount of the
-// original total. This closes the float-truncation off-by-one drift that would
-// otherwise break the invariant total_cost == input + output + cacheR + cacheW.
 func TestApplyByokBillingMode_ServiceFeeTotalClosed(t *testing.T) {
-	db, appProv := setupTestDB(t)
-	bus := eventbus.NewMemoryBus()
-	logger, _ := zap.NewDevelopment()
-
-	db.Create(&models.Setting{Key: "byok_billing_mode", Value: "service_fee"})
-	db.Create(&models.Setting{Key: "byok_service_fee_ratio", Value: "0.1"})
-
-	settler := newTestSettler(appProv, bus, logger)
-	q := dao.NewAdminQuery(dao.NewContext(appProv))
-
-	// Inputs chosen so that per-bucket truncation produces 99+100+100+100 = 399,
-	// while truncating the un-discounted total (4002 * 0.1 = 400.2 → 400) drifts
-	// by one. The bug is exactly that drift.
-	entry := protocol.UsageLogEntry{OwnerType: "private"}
-	in, out, cr, cw, total, mode, _ := settler.applyByokBillingMode(q, entry, 999, 1000, 1001, 1002, 4002)
-
-	if mode != "service_fee" {
-		t.Fatalf("mode = %q, want %q", mode, "service_fee")
-	}
-	if got, want := in+out+cr+cw, int64(399); got != want {
-		t.Fatalf("per-bucket sum = %d, want %d (in=%d out=%d cr=%d cw=%d)", got, want, in, out, cr, cw)
-	}
-	if total != in+out+cr+cw {
-		t.Fatalf("total = %d, want %d = sum(in=%d, out=%d, cr=%d, cw=%d); total_cost must close against per-bucket costs",
-			total, in+out+cr+cw, in, out, cr, cw)
+	in, out, cr, cw, total, _ := modelCostsForTest(0.1, true, 999, 1000, 1001, 1002)
+	if in+out+cr+cw != 399 || total != 399 {
+		t.Fatalf("total = %d, buckets = %d/%d/%d/%d; want total 399", total, in, out, cr, cw)
 	}
 }

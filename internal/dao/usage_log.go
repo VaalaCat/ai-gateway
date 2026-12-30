@@ -34,6 +34,12 @@ func applyUsageLogFilter(db *gorm.DB, filter UsageLogListFilter) *gorm.DB {
 	if filter.UserID != nil {
 		db = db.Where("user_id = ?", *filter.UserID)
 	}
+	if filter.FundingSourceID != nil {
+		db = db.Where("funding_source_id = ?", *filter.FundingSourceID)
+	}
+	if filter.PlanID != nil {
+		db = db.Where("plan_id = ?", *filter.PlanID)
+	}
 	if filter.TokenID != nil {
 		db = db.Where("token_id = ?", *filter.TokenID)
 	}

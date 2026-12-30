@@ -2,6 +2,7 @@ package channel
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
@@ -32,6 +33,9 @@ func (h *Handler) List(c *app.Context, req ListRequest) (api.PaginatedResponse[m
 	)
 	if err != nil {
 		return api.PaginatedResponse[models.Channel]{}, api.InternalError("list channels failed", err)
+	}
+	if err := loadChannelQuotas(q, channels, time.Now()); err != nil {
+		return api.PaginatedResponse[models.Channel]{}, api.InternalError("load channel quotas failed", err)
 	}
 	return api.PaginatedResponse[models.Channel]{Data: channels, Total: total, Page: page, PageSize: pageSize}, nil
 }

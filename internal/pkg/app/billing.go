@@ -12,9 +12,3 @@ type Settler interface {
 	Start()
 	Settle(ctx context.Context, agentID string, logs []protocol.UsageLogEntry)
 }
-
-// QuotaChecker 额度检查器
-// 定期检查用户额度使用情况，对超额用户进行处理
-type QuotaChecker interface {
-	Start()
-}

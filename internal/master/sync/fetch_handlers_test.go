@@ -6,14 +6,60 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestTokenSideIncludesBudget(t *testing.T)       { checkTokenBudget(t, false) }
+func TestBudgetFailureDoesNotHideToken(t *testing.T) { checkTokenBudget(t, true) }
+
+func checkTokenBudget(t *testing.T, unavailable bool) {
+	t.Helper()
+	q, m, db := setupSyncDBWithDatabase(t)
+	require.NoError(t, db.AutoMigrate(&models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}))
+	user := &models.User{Username: "budget-user"}
+	require.NoError(t, m.User().Create(user))
+	token := &models.Token{Key: "sk-budget", UserID: user.ID, Status: consts.StatusEnabled}
+	require.NoError(t, m.Token().Create(token))
+	require.NoError(t, m.Channel().Create(&models.Channel{ChannelCore: models.ChannelCore{Name: "budget"}, Models: "gpt-4o"}))
+	require.Nil(t, m.ModelRouting().Create(&models.ModelRouting{
+		Name: "budget-route", Scope: models.RoutingScopeToken, TokenID: token.ID, Enabled: true,
+		Members: `[{"ref":"gpt-4o","priority":0,"weight":1}]`,
+	}))
+	_, err := m.Billing().EnsureWallet(user.ID, 100, 12)
+	require.NoError(t, err)
+	spec := billing.QuotaSpec{Metric: billing.MetricCalls, Limit: 10, Period: billing.Period{Kind: billing.PeriodLifetime}}
+	for range 2 {
+		require.NoError(t, m.Billing().CreateFundingSource(&models.FundingSource{UserID: user.ID}, []billing.QuotaSpec{spec}))
+	}
+	require.NoError(t, m.Billing().CreateQuota(&billing.Quota{OwnerType: billing.OwnerToken, OwnerID: token.ID, QuotaSpec: spec}))
+	if unavailable {
+		require.NoError(t, db.Migrator().DropTable(&models.QuotaUsage{}))
+	}
+	_, side, found, err := (tokenFetchHandler{budget: budgetLoader{application: &dbApp{db: db}}}).Fetch(t.Context(), q, token.Key)
+	require.NoError(t, err)
+	require.True(t, found)
+	var got protocol.TokenFetchSide
+	require.NoError(t, json.Unmarshal(side, &got))
+	require.Equal(t, user.ID, got.User.ID)
+	require.Contains(t, got.TokenRoutings.Routings, "budget-route")
+	require.NotNil(t, got.Budget)
+	if unavailable {
+		require.Contains(t, got.Budget.Unavailable, billing.QuotaOwner{OwnerType: billing.OwnerUser, OwnerID: user.ID})
+		require.Empty(t, got.Budget.Sources)
+	} else {
+		require.Len(t, got.Budget.Sources, 3)
+		require.Len(t, got.Budget.Limits, 1)
+		require.Len(t, got.Budget.Usages, 1)
+	}
+}
 
 // dbApp 是测试专用的最小 AppProvider，满足 dao.AppProvider 接口。
 type dbApp struct{ db *gorm.DB }
@@ -299,30 +345,6 @@ func TestUserFetchHandler_NotFound(t *testing.T) {
 	_, _, found, _ := userFetchHandler{}.Fetch(context.Background(), q, "999999")
 	if found {
 		t.Fatal("unknown user id should be Found=false")
-	}
-}
-
-func TestMarshalSyncedUser_IncludesQuota(t *testing.T) {
-	q, m := setupSyncDB(t)
-	if err := m.User().Create(&models.User{
-		Username: "quota-user", Password: "x", GroupID: 2, Quota: 123, Status: consts.StatusEnabled,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	user, err := q.User().GetByUsername("quota-user")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw := marshalSyncedUser(q, user.ID)
-	if raw == nil {
-		t.Fatal("expected non-nil raw from marshalSyncedUser")
-	}
-	var su protocol.SyncedUser
-	if err := json.Unmarshal(raw, &su); err != nil {
-		t.Fatal(err)
-	}
-	if su.Quota != 123 {
-		t.Errorf("Quota = %d, want 123", su.Quota)
 	}
 }
 

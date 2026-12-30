@@ -29,7 +29,7 @@ import { StatusSelect } from "@/components/business/status-select";
 import { NumberUnitInput } from "@/components/business/number-unit-input";
 import { ModelMappingInput } from "@/components/ui/model-mapping-input";
 import { RoleMappingEditor } from "@/components/channel/role-mapping-editor";
-import { LimitRulesEditor } from "./channel-form/limit-rules-editor";
+import { ChannelCutoffEditor, ChannelQuotaRulesEditor } from "./channel-form/limit-rules-editor";
 import {
   batchFieldGroupMessageKeys,
   type BatchFieldGroupMessageKey,
@@ -44,11 +44,8 @@ import {
   parseAffinity,
   parseChannelAuth,
   getChannelAuthValidationError,
-  parseLimit,
   parseResilience,
   getPublicDisplayNameValidationError,
-  serializeChannelLimitForPayload,
-  stringifyLimit,
 } from "./channel-form/utils";
 import { useBatchEditChannels } from "@/lib/api/channels";
 import { cn } from "@/lib/utils";
@@ -69,7 +66,8 @@ type BatchFieldControl<K extends BatchEditableKey> =
   K extends "status" ? "status"
   : K extends "model_mapping" ? "modelMapping"
   : K extends "role_mapping" ? "roleMapping"
-  : K extends "limit" ? "limit"
+  : K extends "quotas" ? "quotas"
+  : K extends "disable_at" ? "cutoff"
   : K extends "affinity" ? "affinity"
   : K extends "resilience" ? "resilience"
   : K extends "endpoints" ? "endpoints"
@@ -116,7 +114,8 @@ const batchFieldRegistry = [
   batchField("priority", "priority", "batchEditGroupRouting", "number", Number),
   batchField("test_model", "testModel", "batchEditGroupRouting", "input", String),
   batchField("auto_ban", "autoBan", "batchEditGroupRouting", "number", Number),
-  batchField("limit", "usageLimit", "batchEditGroupRouting", "limit", serializeChannelLimitForPayload),
+  batchField("disable_at", "batchCutoff", "batchEditGroupRouting", "cutoff", Number),
+  batchField("quotas", "batchQuotaRules", "batchEditGroupRouting", "quotas", (value) => value),
   batchField("affinity", "batchEditFieldAffinity", "batchEditGroupRouting", "affinity", parseAffinity),
   batchField("model_mapping", "modelMapping", "batchEditGroupProcessing", "modelMapping", String),
   batchField("system_prompt", "systemPrompt", "batchEditGroupProcessing", "textarea", String),
@@ -214,9 +213,11 @@ export function ChannelBatchEditDialog({
 }: ChannelBatchEditDialogProps) {
   const t = useTranslations("channels");
   const tc = useTranslations("common");
+  const tb = useTranslations("budget");
   const batchEdit = useBatchEditChannels();
   const [state, setState] = useState<BatchEditState>(createInitialState);
   const [submitting, setSubmitting] = useState(false);
+  const [editingQuota, setEditingQuota] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const generationRef = useRef(0);
   const fields = useMemo(() => buildBatchFields(state), [state]);
@@ -228,6 +229,7 @@ export function ChannelBatchEditDialog({
     setState(createInitialState());
     setError(null);
     setSubmitting(false);
+    setEditingQuota(false);
   };
 
   useEffect(() => {
@@ -239,6 +241,7 @@ export function ChannelBatchEditDialog({
   }, [open]);
 
   const setField = <K extends BatchEditableKey>(key: K, patch: Partial<BatchFieldState<BatchFormValue<K>>>) => {
+    if (key === "quotas" && patch.enabled === false) setEditingQuota(false);
     setState((current) => ({
       ...current,
       [key]: { ...current[key], ...patch },
@@ -266,7 +269,7 @@ export function ChannelBatchEditDialog({
   };
 
   const submit = async () => {
-    if (ids.length === 0 || Object.keys(fields).length === 0 || isPending) return;
+    if (ids.length === 0 || Object.keys(fields).length === 0 || isPending || editingQuota) return;
     if ("error" in normalizedIDs) {
       setError(t(normalizedIDs.error, { limit: MAX_BATCH_EDIT_IDS }));
       return;
@@ -284,6 +287,7 @@ export function ChannelBatchEditDialog({
       setError(t(authError));
       return;
     }
+    if (fields.quotas?.length === 0 && !window.confirm(tb("channelBatchHint"))) return;
     const requestFields = {
       ...fields,
       ...(normalizedPublicDisplayName && { public_display_name: normalizedPublicDisplayName.value }),
@@ -326,7 +330,8 @@ export function ChannelBatchEditDialog({
                     .filter((field) => field.group === group)
                     .map((field) => (
                       <BatchField key={field.key} field={field} state={state} setField={setField} t={t}>
-                        {renderFieldControl(field, batchForm, setBatchForm, setFormValue, state[field.key].enabled, `batch-edit-${field.key}-editor-label`, t)}
+                        {field.key === "quotas" ? state.quotas.enabled && <ChannelQuotaRulesEditor replacement rules={batchForm.quotas} onChange={(quotas) => setFormValue("quotas", quotas)} onEditingChange={setEditingQuota}/>
+                          : renderFieldControl(field, batchForm, setBatchForm, setFormValue, state[field.key].enabled, `batch-edit-${field.key}-editor-label`, t)}
                       </BatchField>
                     ))}
                 </FieldGroup>
@@ -341,7 +346,7 @@ export function ChannelBatchEditDialog({
           <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
             {tc("cancel")}
           </Button>
-          <Button type="button" onClick={submit} disabled={isPending || ids.length === 0 || Object.keys(fields).length === 0}>
+          <Button type="button" onClick={submit} disabled={isPending || editingQuota || ids.length === 0 || Object.keys(fields).length === 0}>
             {isPending ? t("batchEditApplying") : t("batchEditApply", { count: targetCount })}
           </Button>
         </DialogFooter>
@@ -366,7 +371,7 @@ function BatchField({
   const selected = state[field.key].enabled;
   const checkboxID = `batch-edit-${field.key}`;
   const editorLabelID = `batch-edit-${field.key}-editor-label`;
-  const spansBothColumns = ["modelMapping", "roleMapping", "limit", "affinity", "resilience", "endpoints", "auth"].includes(field.control);
+  const spansBothColumns = ["modelMapping", "roleMapping", "quotas", "affinity", "resilience", "endpoints", "auth"].includes(field.control);
   return (
     <Field
       orientation="horizontal"
@@ -451,8 +456,8 @@ function renderFieldControl<K extends BatchEditableKey>(
       return <ModelMappingInput value={form.model_mapping} onChange={(value) => setValue(key, value as BatchFormValue<K>)} />;
     case "roleMapping":
       return <RoleMappingEditor value={form.role_mapping} onChange={(value) => setValue(key, value as BatchFormValue<K>)} />;
-    case "limit":
-      return <LimitRulesEditor limit={parseLimit(form.limit)} onChange={(value) => setValue(key, stringifyLimit(value) as BatchFormValue<K>)} />;
+    case "cutoff":
+      return enabled ? <ChannelCutoffEditor value={form.disable_at} onChange={(value) => setValue(key, value as BatchFormValue<K>)}/> : null;
     case "affinity":
       return <AffinitySection form={form} setForm={setForm} />;
     case "resilience":

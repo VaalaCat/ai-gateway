@@ -3,15 +3,20 @@ package genericapi
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/agent/auth"
+	"github.com/VaalaCat/ai-gateway/internal/agent/cache"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/agentproxy"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/apiattempt"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/app"
+	"github.com/VaalaCat/ai-gateway/internal/pkg/ginutil"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/protocol"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -22,7 +27,7 @@ type PermissionChecker interface {
 }
 
 type QuotaChecker interface {
-	Allow(context.Context, uint, protocol.SyncedAPIService) error
+	Allow(context.Context, billing.Request) error
 }
 
 type ProtocolHandler interface {
@@ -77,6 +82,7 @@ type AgentPick struct {
 }
 
 type APIExecution struct {
+	StartedAt         time.Time
 	Request           *RequestContext
 	Result            apiattempt.APIExecutionResult
 	Err               error
@@ -105,9 +111,12 @@ type RequestContext struct {
 	ClientUpgradeCommitted bool
 	ClientStatusCode       int
 	sourceTrace            *sourceAPITraceCapture
+	permissionStore        *cache.Store
+	permissionGeneration   uint64
 }
 
 type HandlerOptions struct {
+	AuthStore             *cache.Store
 	Finder                ServiceRouteFinder
 	Permission            PermissionChecker
 	Quota                 QuotaChecker
@@ -128,6 +137,7 @@ type HandlerOptions struct {
 }
 
 type Handler struct {
+	authStore             *cache.Store
 	finder                ServiceRouteFinder
 	permission            PermissionChecker
 	quota                 QuotaChecker
@@ -149,7 +159,8 @@ func NewHandler(options HandlerOptions) *Handler {
 		executor = NewExecutor(options.Handlers)
 	}
 	return &Handler{
-		finder: options.Finder, permission: options.Permission, quota: options.Quota,
+		authStore: options.AuthStore,
+		finder:    options.Finder, permission: options.Permission, quota: options.Quota,
 		limiter: options.Limiter, agentPicker: options.AgentPicker,
 		executionCapabilities: options.ExecutionCapabilities, masterUsageSupport: options.MasterUsageSupport,
 		sourceAgentID: options.SourceAgentID, traceSettings: options.TraceSettings,
@@ -186,9 +197,21 @@ func WriteTokenAuthFailure(c *gin.Context, failure auth.TokenAuthFailure) {
 }
 
 func (h *Handler) Serve(c *gin.Context) {
+	startedAt, ok := ginutil.FindRequestStart(c)
+	if !ok {
+		startedAt = time.Now()
+	}
 	requestID := setRequestID(c)
+	// 1. 从读认证资料前开始记录授权代号。
+	var generation uint64
+	if h != nil && h.authStore != nil {
+		generation = h.authStore.APIPermissionGeneration()
+		if !auth.AuthenticateToken(c, h.authStore, WriteTokenAuthFailure, true) {
+			return
+		}
+	}
 	requested, requestedErr := requestedProtocol(c.Request)
-	publication := h.beginPublication(requestID, requested)
+	publication := h.beginPublication(requestID, requested, startedAt)
 	if requestedErr != nil {
 		writeHandlerError(c, requestID, requestedErr)
 		publication.FinishMetrics(requestedErr)
@@ -199,22 +222,66 @@ func (h *Handler) Serve(c *gin.Context) {
 		publication.FinishMetrics(ErrExecutionUnavailable)
 		return
 	}
-	rc, permit, err := h.prepare(c, requestID, requested)
-	if err == nil {
-		publication.StartExecution(rc)
-		err = h.dispatch(c.Request.Context(), rc)
+	// 2. 只重做尚未发出的请求，重新读取身份、路由、权限和上游。
+	requestBody := c.Request.Body
+	for attempt := 0; attempt < 2; attempt++ {
+		rc, permit, err := h.prepare(c, requestID, requested, publication.startedAt)
+		if h != nil && h.authStore != nil {
+			if rc != nil {
+				rc.permissionStore = h.authStore
+				rc.permissionGeneration = generation
+			}
+			if h.authStore.APIPermissionGeneration() != generation {
+				err = errAPIPermissionChanged
+			}
+		}
+		if err == nil {
+			publication.StartExecution(rc)
+			err = h.dispatch(c.Request.Context(), rc)
+		}
+		if !errors.Is(err, errAPIPermissionChanged) || attempt != 0 || (rc != nil && rc.Execution.ProviderDispatched) {
+			if errors.Is(err, errAPIPermissionChanged) {
+				err = ErrPermissionFactsUnavailable
+			}
+			publication.Publish(c, rc, permit, err)
+			return
+		}
+		if permit != nil {
+			permit.Release()
+		}
+		c.Request.Body = requestBody
+		generation = h.authStore.APIPermissionGeneration()
+		if !auth.AuthenticateToken(c, h.authStore, WriteTokenAuthFailure, true) {
+			publication.FinishMetrics(ErrPermissionFactsUnavailable)
+			return
+		}
+		if h.masterUsageSupport != nil && !h.masterUsageSupport.SupportsGenericAPIUsage() {
+			writeHandlerError(c, requestID, ErrExecutionUnavailable)
+			publication.FinishMetrics(ErrExecutionUnavailable)
+			return
+		}
 	}
-	publication.Publish(c, rc, permit, err)
 }
 
-func (h *Handler) beginPublication(requestID, protocol string) *Publication {
+var errAPIPermissionChanged = errors.New("API permissions changed before dispatch")
+
+// checkPermissionGeneration 检查认证、路由与上游是否仍属同一代。
+func (rc *RequestContext) checkPermissionGeneration() error {
+	// 1. 仅源端已记录代号的请求参与校验。
+	if rc.permissionStore != nil && rc.permissionGeneration != rc.permissionStore.APIPermissionGeneration() {
+		return errAPIPermissionChanged
+	}
+	return nil
+}
+
+func (h *Handler) beginPublication(requestID, protocol string, startedAt time.Time) *Publication {
 	if h == nil {
-		return (*Publisher)(nil).Begin(requestID, protocol)
+		return (*Publisher)(nil).beginAt(requestID, protocol, startedAt)
 	}
-	return h.publisher.Begin(requestID, protocol)
+	return h.publisher.beginAt(requestID, protocol, startedAt)
 }
 
-func (h *Handler) prepare(c *gin.Context, requestID, requested string) (*RequestContext, APIPermit, error) {
+func (h *Handler) prepare(c *gin.Context, requestID, requested string, startedAt time.Time) (*RequestContext, APIPermit, error) {
 	if h == nil || h.finder == nil {
 		return nil, nil, ErrExecutionUnavailable
 	}
@@ -226,7 +293,8 @@ func (h *Handler) prepare(c *gin.Context, requestID, requested string) (*Request
 		return nil, nil, gatewayError(CodeAPINotFound, http.StatusNotFound, "", nil)
 	}
 	rc := newRequestContext(c, route, subpath, requestID, apiTracePolicy(c, h.traceSettings))
-	rc.QuotaGateDecision, err = h.authorize(c.Request.Context(), c, route)
+	quotaCtx := context.WithValue(c.Request.Context(), quotaStartedAtKey{}, startedAt)
+	rc.QuotaGateDecision, err = h.authorize(quotaCtx, c, route)
 	if err != nil {
 		return rc, nil, err
 	}
@@ -251,6 +319,15 @@ func (h *Handler) prepare(c *gin.Context, requestID, requested string) (*Request
 		return rc, nil, ErrExecutionAgentIncompatible
 	}
 	return rc, permit, nil
+}
+
+type quotaStartedAtKey struct{}
+
+// QuotaStartedAt 返回通用 API 额度检查使用的入口时刻。
+func QuotaStartedAt(ctx context.Context) time.Time {
+	// 1. 读取请求当前授权轮次共用的入口时间。
+	startedAt, _ := ctx.Value(quotaStartedAtKey{}).(time.Time)
+	return startedAt
 }
 
 func newRequestContext(c *gin.Context, route ServiceRoute, subpath, requestID string, tracePolicy apiattempt.APITracePolicy) *RequestContext {
@@ -288,7 +365,9 @@ func (h *Handler) authorize(ctx context.Context, c *gin.Context, route ServiceRo
 	if err := h.permission.AllowInvoke(ctx, user.TokenID, user.UserID, route.Service.ID, route.Route.ID); err != nil {
 		return "", err
 	}
-	if err := h.quota.Allow(ctx, user.UserID, route.Service); err != nil {
+	request := billing.Request{Kind: billing.RequestAPI, StartedAt: QuotaStartedAt(ctx), UserID: user.UserID, GroupID: user.GroupID, TokenID: user.TokenID,
+		Pricing: billing.Pricing{ConsumesQuota: route.Service.ConsumesQuota}}
+	if err := h.quota.Allow(ctx, request); err != nil {
 		return "rejected", err
 	}
 	return "allow", nil
@@ -304,6 +383,9 @@ func quotaGateDecision(rc *RequestContext) string {
 func (h *Handler) dispatch(ctx context.Context, rc *RequestContext) error {
 	if h == nil || h.executor == nil || rc == nil {
 		return ErrExecutionUnavailable
+	}
+	if err := rc.checkPermissionGeneration(); err != nil {
+		return err
 	}
 	return h.executor.Execute(ctx, rc)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 )
 
@@ -75,7 +76,8 @@ type AdminChannel struct {
 	Resilience          models.ChannelResilience `json:"resilience"`
 	PriceRatio          float64                  `json:"price_ratio"`
 	Free                bool                     `json:"free"`
-	Limit               models.ChannelLimit      `json:"limit"`
+	DisableAt           int64                    `json:"disable_at"`
+	Quotas              []billing.QuotaSpec      `json:"quotas,omitempty"`
 	Affinity            models.ChannelAffinity   `json:"affinity"`
 }
 

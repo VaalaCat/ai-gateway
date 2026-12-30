@@ -3,7 +3,6 @@ package billing
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,9 +95,9 @@ func TestSettlerAutoDisableFailureDoesNotSuppressCommittedQuotaEvent(t *testing.
 	require.NoError(t, db.Create(&models.User{ID: 1, Username: "depleted-trigger", Password: "x", Status: 1, Quota: 1}).Error)
 	require.NoError(t, db.Create(&models.ModelConfig{ModelName: "priced", InputPrice: 1, Status: 1}).Error)
 	bus := eventbus.NewMemoryBus()
-	depletedEvents := 0
-	_, err := events.SubscribeUserQuotaDepleted(bus, func(context.Context, models.User) error {
-		depletedEvents++
+	usageEvents := 0
+	_, err := events.Subscribe(bus, events.QuotaUsagesSyncTopic, func(context.Context, protocol.QuotaUsagesSync) error {
+		usageEvents++
 		return nil
 	})
 	require.NoError(t, err)
@@ -111,7 +110,7 @@ func TestSettlerAutoDisableFailureDoesNotSuppressCommittedQuotaEvent(t *testing.
 	entry.PromptTokens = 1_000_000
 
 	require.Error(t, settler.SettleBatch(t.Context(), "agent", []protocol.UsageLogEntry{entry}))
-	require.Equal(t, 1, depletedEvents)
+	require.Equal(t, 1, usageEvents)
 }
 
 func TestSettlerAggregatesAutoDisableErrorsAndSettlesOtherEntries(t *testing.T) {
@@ -183,10 +182,16 @@ func setupTestDB(t *testing.T) (*gorm.DB, *testAppProvider) {
 	if err := models.AutoMigrate(db); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&models.BillingLog{}); err != nil {
+	if err := db.AutoMigrate(&models.BillingLog{}, &models.FundingSource{}, &models.Quota{}, &models.QuotaUsage{}, &models.APIBillingLog{}); err != nil {
 		t.Fatal(err)
 	}
 	return db, &testAppProvider{db: db}
+}
+
+func seedSettlementWallet(t *testing.T, db *gorm.DB, userID uint, limit int64) {
+	t.Helper()
+	_, err := dao.NewAdminMutation(dao.NewContext(&testAppProvider{db: db})).Billing().EnsureWallet(userID, limit, 0)
+	require.NoError(t, err)
 }
 
 func TestSetupTestDBOwnsSingleSQLiteMemoryConnection(t *testing.T) {
@@ -207,6 +212,7 @@ func TestSettleUsage(t *testing.T) {
 
 	// Setup: user with quota 10000, model pricing
 	db.Create(&models.User{Username: "test", Password: "x", Role: 1, Status: 1, Quota: 10000})
+	seedSettlementWallet(t, db, 1, 10_000)
 	db.Create(&models.ModelConfig{ModelName: "gpt-4o", InputPrice: 2.5, OutputPrice: 10.0, Status: 1})
 
 	settler := newTestSettler(appProv, bus, logger)
@@ -232,15 +238,8 @@ func TestSettleUsage(t *testing.T) {
 		t.Errorf("usage logs = %d, want 1", logCount)
 	}
 
-	// Check user quota decreased
-	var user models.User
-	db.First(&user, 1)
-	if user.Quota >= 10000 {
-		t.Errorf("quota should have decreased, got %d", user.Quota)
-	}
-	if user.UsedQuota <= 0 {
-		t.Errorf("used_quota should be > 0, got %d", user.UsedQuota)
-	}
+	balance := walletForTest(t, db, 1)
+	require.Equal(t, dao.WalletBalance{Remaining: 9250, Used: 750}, balance)
 
 	// Test deduplication
 	settler.Settle(context.Background(), "test-agent", []protocol.UsageLogEntry{
@@ -308,149 +307,39 @@ func TestSettlerExecutionAgentIDPointerPresence(t *testing.T) {
 	require.Empty(t, got[2].AgentID)
 }
 
-// TestSettle_PublishesUserQuotaSync 验证结算后把受影响 user 的最新 Quota 定向回送
-// 给来源 agent。覆盖三类场景：success(有 owner → 发回送)、boundary(全 owner-less →
-// 不发)、failure(user 不存在 → 跳过该 id)。
-func TestSettle_PublishesUserQuotaSync(t *testing.T) {
-	t.Run("success_publishes_for_seeded_user", func(t *testing.T) {
-		db, appProv := setupTestDB(t)
-		bus := eventbus.NewMemoryBus()
-		logger := zap.NewNop()
-
-		db.Create(&models.User{ID: 9, Username: "u9", Password: "x", Role: 1, Status: 1, Quota: 10000, GroupID: 2})
-		db.Create(&models.ModelConfig{ModelName: "m", InputPrice: 2.5, OutputPrice: 10.0, Status: 1})
-
-		got := make(chan protocol.UserQuotaSync, 1)
-		_, err := events.SubscribeUserQuotaSync(bus, func(_ context.Context, m protocol.UserQuotaSync) error {
-			got <- m
-			return nil
-		})
-		require.NoError(t, err)
-
-		settler := newTestSettler(appProv, bus, logger)
-		settler.Settle(context.Background(), "agentX", []protocol.UsageLogEntry{
-			{
-				RequestID:        "req-sync-1",
-				UserID:           9,
-				TokenID:          1,
-				ChannelID:        1,
-				ModelName:        "m",
-				PromptTokens:     100,
-				CompletionTokens: 50,
-				Status:           1,
-				Timestamp:        time.Now().Unix(),
-			},
-		})
-
-		select {
-		case m := <-got:
-			require.Equal(t, "agentX", m.AgentID)
-			require.Len(t, m.Users, 1)
-			require.Equal(t, uint(9), m.Users[0].ID)
-			require.Equal(t, uint(2), m.Users[0].GroupID)
-			// Quota 应为结算扣减后的余额(< 初始 10000)
-			require.Less(t, m.Users[0].Quota, int64(10000))
-		case <-time.After(time.Second):
-			t.Fatal("timeout waiting user.quota_synced")
-		}
-	})
-
-	t.Run("boundary_no_owner_publishes_nothing", func(t *testing.T) {
-		db, appProv := setupTestDB(t)
-		bus := eventbus.NewMemoryBus()
-		logger := zap.NewNop()
-
-		db.Create(&models.ModelConfig{ModelName: "m", InputPrice: 2.5, OutputPrice: 10.0, Status: 1})
-
-		var count atomic.Int64
-		_, err := events.SubscribeUserQuotaSync(bus, func(_ context.Context, _ protocol.UserQuotaSync) error {
-			count.Add(1)
-			return nil
-		})
-		require.NoError(t, err)
-
-		settler := newTestSettler(appProv, bus, logger)
-		settler.Settle(context.Background(), "agentX", []protocol.UsageLogEntry{
-			{
-				RequestID: "req-sync-anon",
-				UserID:    0,
-				TokenName: "anon",
-				ModelName: "m",
-				Status:    1,
-				Timestamp: time.Now().Unix(),
-			},
-		})
-
-		time.Sleep(100 * time.Millisecond)
-		require.Equal(t, int64(0), count.Load(), "owner-less batch must not publish UserQuotaSync")
-	})
-
-	t.Run("failure_missing_user_skipped", func(t *testing.T) {
-		_, appProv := setupTestDB(t)
-		bus := eventbus.NewMemoryBus()
-		logger := zap.NewNop()
-
-		var count atomic.Int64
-		_, err := events.SubscribeUserQuotaSync(bus, func(_ context.Context, _ protocol.UserQuotaSync) error {
-			count.Add(1)
-			return nil
-		})
-		require.NoError(t, err)
-
-		settler := newTestSettler(appProv, bus, logger)
-		// user 777 不存在 → GetByID 报错 → 跳过 → users 为空 → 不发
-		settler.Settle(context.Background(), "agentX", []protocol.UsageLogEntry{
-			{
-				RequestID: "req-sync-missing",
-				UserID:    777,
-				ModelName: "m",
-				Status:    1,
-				Timestamp: time.Now().Unix(),
-			},
-		})
-
-		time.Sleep(100 * time.Millisecond)
-		require.Equal(t, int64(0), count.Load(), "missing user must be skipped → no publish")
-	})
-}
-
-func TestQuotaDepletion(t *testing.T) {
+func TestSettlePublishesCommittedUsageToSource(t *testing.T) {
 	db, appProv := setupTestDB(t)
 	bus := eventbus.NewMemoryBus()
-	logger, _ := zap.NewDevelopment()
-
-	// User with very small quota
-	db.Create(&models.User{Username: "poor", Password: "x", Role: 1, Status: 1, Quota: 1})
-	db.Create(&models.Token{UserID: 1, Key: "sk-poor", Name: "t1", Status: 1, ExpiredAt: -1})
-	db.Create(&models.ModelConfig{ModelName: "gpt-4o", InputPrice: 2.5, OutputPrice: 10.0, Status: 1})
-
-	settler := newTestSettler(appProv, bus, logger)
-	checker := NewQuotaChecker(appProv, bus, logger)
-	checker.Start()
-
-	// Settle large usage
-	settler.Settle(context.Background(), "test-agent", []protocol.UsageLogEntry{
-		{
-			RequestID:        "req-deplete",
-			UserID:           1,
-			TokenID:          1,
-			ChannelID:        1,
-			ModelName:        "gpt-4o",
-			PromptTokens:     10000,
-			CompletionTokens: 5000,
-			Timestamp:        time.Now().Unix(),
-		},
-	})
-
-	// Wait for async event processing
-	time.Sleep(100 * time.Millisecond)
-
-	// Token should be disabled
+	defer bus.Close()
+	require.NoError(t, db.Create(&models.User{ID: 9, Username: "u9", Quota: 1}).Error)
+	seedSettlementWallet(t, db, 9, 1)
+	require.NoError(t, db.Create(&models.Token{ID: 1, UserID: 9, Key: "sk-u9", Status: 1}).Error)
+	require.NoError(t, db.Create(&models.ModelConfig{ModelName: "m", InputPrice: 2.5, OutputPrice: 10, Status: 1}).Error)
+	got := make(chan protocol.QuotaUsagesSync, 1)
+	_, err := events.Subscribe(bus, events.QuotaUsagesSyncTopic, func(_ context.Context, m protocol.QuotaUsagesSync) error { got <- m; return nil })
+	require.NoError(t, err)
+	settler := newTestSettler(appProv, bus, zap.NewNop())
+	exec := "execution-agent"
+	require.NoError(t, settler.SettleBatch(t.Context(), "source-agent", []protocol.UsageLogEntry{{
+		RequestID: "req-sync-1", UserID: 9, TokenID: 1, ModelName: "m", PromptTokens: 100, CompletionTokens: 50, ExecutionAgentID: &exec,
+	}}))
+	update := <-got
+	require.Equal(t, "source-agent", update.AgentID)
+	require.Len(t, update.Usages, 1)
+	require.EqualValues(t, 75, update.Usages[0].Used)
+	require.Equal(t, dao.WalletBalance{Remaining: -74, Used: 75}, walletForTest(t, db, 9))
 	var token models.Token
-	db.First(&token, 1)
-	if token.Status != 0 {
-		t.Errorf("token status = %d, want 0 (disabled)", token.Status)
-	}
+	require.NoError(t, db.First(&token, 1).Error)
+	require.EqualValues(t, 1, token.Status)
+}
+
+func walletForTest(t *testing.T, db *gorm.DB, userID uint) dao.WalletBalance {
+	t.Helper()
+	balances, err := dao.NewAdminQuery(dao.NewContext(&testAppProvider{db: db})).Billing().WalletBalances([]uint{userID})
+	require.NoError(t, err)
+	balance, ok := balances[userID]
+	require.True(t, ok, "wallet should exist")
+	return balance
 }
 
 func TestSettleUsage_SystemTestOwnerlessPersistsUsageLogWithoutQuotaDeduction(t *testing.T) {
@@ -458,8 +347,9 @@ func TestSettleUsage_SystemTestOwnerlessPersistsUsageLogWithoutQuotaDeduction(t 
 	bus := eventbus.NewMemoryBus()
 	logger, _ := zap.NewDevelopment()
 
-	sentinelUser := models.User{Username: "system-ownerless-sentinel", Password: "x", Role: 1, Status: 1, Quota: 10000}
-	db.Create(&sentinelUser)
+	sentinelUser := models.User{Username: "system-ownerless-sentinel", Password: "x", Role: 1, Status: 1}
+	require.NoError(t, db.Create(&sentinelUser).Error)
+	seedSettlementWallet(t, db, sentinelUser.ID, 10000)
 	db.Create(&models.ModelConfig{ModelName: "gpt-4o", InputPrice: 2.5, OutputPrice: 10.0, Status: 1})
 
 	settler := newTestSettler(appProv, bus, logger)
@@ -490,16 +380,7 @@ func TestSettleUsage_SystemTestOwnerlessPersistsUsageLogWithoutQuotaDeduction(t 
 		}
 	}
 
-	var user models.User
-	if err := db.First(&user, sentinelUser.ID).Error; err != nil {
-		t.Fatalf("query sentinel user failed: %v", err)
-	}
-	if user.Quota != 10000 {
-		t.Fatalf("quota = %d, want 10000", user.Quota)
-	}
-	if user.UsedQuota != 0 {
-		t.Fatalf("used_quota = %d, want 0", user.UsedQuota)
-	}
+	require.Equal(t, dao.WalletBalance{Remaining: 10000}, walletForTest(t, db, sentinelUser.ID))
 }
 
 func TestSettleUsage_NonSystemOwnerlessPersistsUsageLogWithoutUserDeduction(t *testing.T) {
@@ -507,8 +388,9 @@ func TestSettleUsage_NonSystemOwnerlessPersistsUsageLogWithoutUserDeduction(t *t
 	bus := eventbus.NewMemoryBus()
 	logger, _ := zap.NewDevelopment()
 
-	sentinelUser := models.User{Username: "ownerless-sentinel", Password: "x", Role: 1, Status: 1, Quota: 10000}
-	db.Create(&sentinelUser)
+	sentinelUser := models.User{Username: "ownerless-sentinel", Password: "x", Role: 1, Status: 1}
+	require.NoError(t, db.Create(&sentinelUser).Error)
+	seedSettlementWallet(t, db, sentinelUser.ID, 10000)
 	db.Create(&models.ModelConfig{ModelName: "gpt-4o", InputPrice: 2.5, OutputPrice: 10.0, Status: 1})
 
 	settler := newTestSettler(appProv, bus, logger)
@@ -539,16 +421,7 @@ func TestSettleUsage_NonSystemOwnerlessPersistsUsageLogWithoutUserDeduction(t *t
 		}
 	}
 
-	var user models.User
-	if err := db.First(&user, sentinelUser.ID).Error; err != nil {
-		t.Fatalf("query sentinel user failed: %v", err)
-	}
-	if user.Quota != 10000 {
-		t.Fatalf("quota = %d, want 10000", user.Quota)
-	}
-	if user.UsedQuota != 0 {
-		t.Fatalf("used_quota = %d, want 0", user.UsedQuota)
-	}
+	require.Equal(t, dao.WalletBalance{Remaining: 10000}, walletForTest(t, db, sentinelUser.ID))
 }
 
 func TestSettleUsagePersistsFailedStatus(t *testing.T) {

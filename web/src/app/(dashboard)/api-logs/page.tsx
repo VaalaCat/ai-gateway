@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 import { keepPreviousData } from "@tanstack/react-query";
 import { TimerReset } from "lucide-react";
@@ -43,6 +43,7 @@ import { parseNonNegativeDecimal, parsePositiveDecimal } from "@/lib/utils/decim
 import { dateStrToExclusiveEndTs, tsToDateStr } from "@/lib/utils/date-range";
 import { defaultLogColumnVisibility, useLogColumns } from "./_components/log-columns";
 import { APIRequestDetails } from "./_components/request-details";
+import { fundingSourceLogFilters } from "@/components/billing/funding-source-logs";
 
 function positiveInteger(value: FilterValues[string]) {
   return parsePositiveDecimal(value);
@@ -76,6 +77,7 @@ function logQuery(
   values: FilterValues,
   page: number,
   pageSize: number,
+  isAdmin: boolean,
 ): APIRequestLogParams {
   const requestID = typeof values.request_id === "string" ? values.request_id : "";
   const apiServiceID = positiveInteger(values.api_service_id);
@@ -83,6 +85,8 @@ function logQuery(
   const apiUpstreamID = positiveInteger(values.api_upstream_id);
   const tokenID = positiveInteger(values.token_id);
   const userID = positiveInteger(values.user_id);
+  const fundingSourceID = positiveInteger(values.funding_source_id);
+  const planID = positiveInteger(values.plan_id);
   const status = statusCode(values.status_code);
   const start = unixSeconds(values.start);
   const end = unixSeconds(values.end);
@@ -93,7 +97,9 @@ function logQuery(
     ...(apiRouteID !== undefined ? { api_route_id: apiRouteID } : {}),
     ...(apiUpstreamID !== undefined ? { api_upstream_id: apiUpstreamID } : {}),
     ...(tokenID !== undefined ? { token_id: tokenID } : {}),
-    ...(userID !== undefined ? { user_id: userID } : {}),
+    ...(isAdmin && userID !== undefined ? { user_id: userID } : {}),
+    ...(fundingSourceID !== undefined ? { funding_source_id: fundingSourceID } : {}),
+    ...(isAdmin && planID !== undefined ? { plan_id: planID } : {}),
     ...(status !== undefined ? { status_code: status } : {}),
     ...(start !== undefined ? { start } : {}),
     ...(end !== undefined ? { end } : {}),
@@ -130,7 +136,13 @@ function PageSkeleton() {
 }
 
 export default function APILogsPage() {
+  const { user, isAdmin } = useAuth();
+  return <APILogsPageContent key={`${user?.user_id}:${isAdmin}`} />;
+}
+
+function APILogsPageContent() {
   const t = useTranslations("apiLogs");
+  const tb = useTranslations("budget");
   const { user, isAdmin } = useAuth();
   const capability = useCapabilities(user?.user_id);
   const enabled = capability.data?.generic_api?.logs === true;
@@ -155,7 +167,8 @@ export default function APILogsPage() {
       },
       token_id: { kind: "picker", entity: "token", advanced: true },
     } : {}),
-  }) satisfies FilterSpec, [isAdmin, t]);
+    ...fundingSourceLogFilters(isAdmin, { source: tb("fundingSource"), plan: tb("fundingPlan"), selectUser: tb("fundingSourceSelectUser") }),
+  }) satisfies FilterSpec, [isAdmin, t, tb]);
   const urlFilterSpec = useMemo(() => ({
     time: { kind: "time", defaultDays: 7, maxHourDays: 365, showGran: false },
     ...filterSpec,
@@ -172,13 +185,17 @@ export default function APILogsPage() {
   const autoRefreshLabel = autoRefreshMs === null
     ? t("autoRefreshOff")
     : t("autoRefreshEvery", { seconds: autoRefreshMs / 1_000 });
-  const query = useMemo(() => logQuery(filters, page, pageSize), [filters, page, pageSize]);
+  const query = useMemo(() => logQuery(filters, page, pageSize, isAdmin), [filters, isAdmin, page, pageSize]);
   const logs = useAPIRequestLogs(query, isAdmin ? "admin" : "portal", {
     enabled,
     placeholderData: keepPreviousData,
     refetchInterval: autoRefreshMs ?? false,
   });
-  const columns = useLogColumns(setRawLog, { showInternal: isAdmin });
+  const selectedUserID = query.user_id;
+  const selectSource = useCallback((id: number, ownerID?: number) => {
+    setFilters({ funding_source_id: id, ...(isAdmin && !selectedUserID && ownerID ? { user_id: ownerID } : {}) });
+  }, [isAdmin, selectedUserID, setFilters]);
+  const columns = useLogColumns(setRawLog, { showInternal: isAdmin, onSelectSource: selectSource });
   const rawLogText = useMemo(() => rawLog ? JSON.stringify(rawLog, null, 2) : "", [rawLog]);
   const responsePage = logs.data?.page ?? page;
   const responsePageSize = logs.data?.page_size ?? pageSize;
@@ -193,9 +210,11 @@ export default function APILogsPage() {
   };
 
   function updateFilters(next: Partial<FilterValues>) {
-    setFilters("api_service_id" in next
-      ? { ...next, api_route_id: undefined, api_upstream_id: undefined }
-      : next);
+    setFilters({
+      ...next,
+      ...("api_service_id" in next ? { api_route_id: undefined, api_upstream_id: undefined } : {}),
+      ...("user_id" in next ? { funding_source_id: undefined } : {}),
+    });
   }
 
   useEffect(() => {
@@ -244,7 +263,7 @@ export default function APILogsPage() {
             onPaginationChange={(nextPage, nextSize) => setPagination(nextSize === responsePageSize ? nextPage : 1, nextSize)}
             defaultColumnVisibility={defaultLogColumnVisibility}
             getRowId={(row) => row.request_id}
-            renderExpandedRow={(row) => <APIRequestDetails request={row.original} showInternal={isAdmin} />}
+            renderExpandedRow={(row) => <APIRequestDetails request={row.original} showInternal={isAdmin} onSelectSource={selectSource} />}
             expandedRowWidth="viewport"
             storageKey="api-request-logs-columns"
             toolbar={(table) => (

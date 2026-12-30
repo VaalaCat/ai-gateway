@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"time"
 
 	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
@@ -77,11 +78,20 @@ func (e ChannelBatchEditor) Edit(
 		return nil, err
 	}
 	e.publishUpdates(ctx, updated)
+	if patch.quotas != nil {
+		notifyChannelQuotas(ctx, e.Bus, normalizedIDs)
+	}
 	return updated, nil
 }
 
 func prepareChannelBatchUpdate(txCtx dao.Context, ids []uint, patch ChannelPatch) ([]models.Channel, error) {
 	query := dao.NewAdminQuery(txCtx).Channel()
+	mutation := dao.NewAdminMutation(txCtx)
+	if patch.quotas != nil {
+		if _, err := mutation.Billing().LockBillingUser(0); err != nil {
+			return nil, err
+		}
+	}
 	channels, err := query.ListByIDs(ids)
 	if err != nil {
 		return nil, fmt.Errorf("list channels for batch edit: %w", err)
@@ -99,16 +109,26 @@ func prepareChannelBatchUpdate(txCtx dao.Context, ids []uint, patch ChannelPatch
 			)
 		}
 	}
-	rowsAffected, err := dao.NewAdminMutation(txCtx).Channel().UpdateByIDs(ids, patch.Assignments())
-	if err != nil {
-		return nil, fmt.Errorf("update channels for batch edit: %w", err)
+	if len(patch.assignments) > 0 {
+		rowsAffected, err := mutation.Channel().UpdateByIDs(ids, patch.Assignments())
+		if err != nil {
+			return nil, fmt.Errorf("update channels for batch edit: %w", err)
+		}
+		if rowsAffected != int64(len(ids)) {
+			return nil, fmt.Errorf(
+				"batch edit rows affected mismatch: got %d, want %d",
+				rowsAffected,
+				len(ids),
+			)
+		}
 	}
-	if rowsAffected != int64(len(ids)) {
-		return nil, fmt.Errorf(
-			"batch edit rows affected mismatch: got %d, want %d",
-			rowsAffected,
-			len(ids),
-		)
+	if patch.quotas != nil {
+		at := time.Now()
+		for _, id := range ids {
+			if err := replaceChannelQuotas(txCtx, id, patch.quotas, at); err != nil {
+				return nil, err
+			}
+		}
 	}
 	updated, err := query.ListByIDs(ids)
 	if err != nil {

@@ -2,11 +2,9 @@ package dao
 
 import (
 	"errors"
-	"math"
 	"sort"
 
 	"github.com/VaalaCat/ai-gateway/internal/models"
-	"gorm.io/gorm"
 )
 
 type UserQuery interface {
@@ -37,10 +35,9 @@ type AdminUserQuery interface {
 
 type AdminUserMutation interface {
 	Create(user *models.User) error
+	CreateWithWallet(user *models.User) error
 	Update(id uint, updates map[string]any) error
 	Delete(id uint) error
-	UpdateQuota(id uint, delta int64) error
-	DeductQuota(id uint, amount int64) (remainingQuota int64, err error)
 }
 
 type userQuery struct{ ctx *userContextImpl }
@@ -173,47 +170,22 @@ func (m *adminUserMutation) Create(user *models.User) error {
 	return m.ctx.GetCoreDB().Create(user).Error
 }
 
+// CreateWithWallet 在同一核心事务中创建用户及零余额钱包。
+func (m *adminUserMutation) CreateWithWallet(user *models.User) error {
+	// 1. 保存用户，再初始化钱包。
+	return RunInCoreTx(m.ctx, func(tx *baseContext) error {
+		if err := tx.GetCoreDB().Create(user).Error; err != nil {
+			return err
+		}
+		_, err := (&adminBillingMutation{ctx: tx}).EnsureWallet(user.ID, 0, 0)
+		return err
+	})
+}
+
 func (m *adminUserMutation) Update(id uint, updates map[string]any) error {
 	return m.ctx.GetCoreDB().Model(&models.User{}).Where("id = ?", id).Updates(updates).Error
 }
 
 func (m *adminUserMutation) Delete(id uint) error {
 	return m.ctx.GetCoreDB().Delete(&models.User{}, id).Error
-}
-
-func (m *adminUserMutation) UpdateQuota(id uint, delta int64) error {
-	query := m.ctx.GetCoreDB().Model(&models.User{}).Where("id = ?", id)
-	if delta > 0 {
-		query = query.Where("quota <= ?", math.MaxInt64-delta)
-	} else if delta < 0 {
-		query = query.Where("quota >= ?", math.MinInt64-delta)
-	}
-
-	result := query.Update("quota", gorm.Expr("quota + ?", delta))
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return ErrQuotaOutOfRange
-	}
-	return nil
-}
-
-// DeductQuota atomically decrements quota and increments used_quota by amount,
-// then returns the resulting quota value. Must be called within RunInTx for
-// the returned value to be reliable under concurrent access.
-func (m *adminUserMutation) DeductQuota(id uint, amount int64) (int64, error) {
-	result := m.ctx.GetCoreDB().Model(&models.User{}).Where("id = ?", id).
-		Updates(map[string]any{
-			"quota":      gorm.Expr("quota - ?", amount),
-			"used_quota": gorm.Expr("used_quota + ?", amount),
-		})
-	if result.Error != nil {
-		return 0, result.Error
-	}
-	var user models.User
-	if err := m.ctx.GetCoreDB().Select("quota").First(&user, id).Error; err != nil {
-		return 0, err
-	}
-	return user.Quota, nil
 }

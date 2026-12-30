@@ -1,6 +1,9 @@
 package models
 
-import "fmt"
+import (
+	"fmt"
+	"github.com/VaalaCat/ai-gateway/internal/billing"
+)
 
 // 限额指标 / 窗口枚举。
 const (
@@ -79,4 +82,32 @@ type ChannelDisableState struct {
 	Reason      string `json:"reason"`
 	AutoRecover bool   `json:"auto_recover"`
 	TrippedAt   int64  `json:"tripped_at"`
+}
+
+// QuotaSpec 将可等价转换的旧规则转为统一额度。
+func (rule LimitRule) QuotaSpec() (billing.QuotaSpec, bool) {
+	var spec billing.QuotaSpec
+	switch rule.Window {
+	case LimitWindowLifetime, LimitWindowDaily, LimitWindowWeekly, LimitWindowMonthly:
+		spec.Period.Kind = billing.PeriodKind(rule.Window)
+	default:
+		return spec, false
+	}
+	switch rule.Metric {
+	case LimitMetricCalls:
+		spec.Metric = billing.MetricCalls
+	case LimitMetricCost:
+		switch rule.CostBasis {
+		case "", CostBasisRaw:
+			spec.Metric = billing.MetricRawCost
+		case CostBasisBilled:
+			spec.Metric = billing.MetricBilledCost
+		default:
+			return spec, false
+		}
+	default:
+		return spec, false
+	}
+	spec.Limit = rule.Threshold
+	return spec, spec.Validate() == nil
 }

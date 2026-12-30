@@ -3,25 +3,11 @@ package token
 import (
 	"encoding/json"
 
-	"github.com/VaalaCat/ai-gateway/internal/dao"
 	"github.com/VaalaCat/ai-gateway/internal/master/api"
 	"github.com/VaalaCat/ai-gateway/internal/models"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/utils"
 	"gorm.io/datatypes"
 )
-
-// validateTokenOwnerBalance 读取令牌所属用户并检查是否欠费。
-func validateTokenOwnerBalance(users dao.AdminUserQuery, userID uint) error {
-	// 1. 读取余额并拒绝负余额。
-	user, err := users.GetByID(userID)
-	if err != nil {
-		return api.InternalError("load token owner failed", err)
-	}
-	if user.Quota < 0 {
-		return api.BadRequestError("insufficient balance, cannot enable token", nil)
-	}
-	return nil
-}
 
 // normalizeTokenTraceMode 校验并转换令牌追踪模式。
 func normalizeTokenTraceMode(raw any) (models.TokenTraceMode, error) {

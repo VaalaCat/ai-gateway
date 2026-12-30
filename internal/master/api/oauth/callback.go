@@ -194,7 +194,7 @@ func (h *Handler) createUserFromClaims(requestCtx context.Context, claims BindTi
 			GroupID:     1,
 		}
 		m := dao.NewAdminMutation(ctx)
-		if err := m.User().Create(u); err != nil {
+		if err := m.User().CreateWithWallet(u); err != nil {
 			return err
 		}
 		ident := &models.OAuthIdentity{

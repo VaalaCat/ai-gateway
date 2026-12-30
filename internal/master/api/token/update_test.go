@@ -432,8 +432,8 @@ func TestUpdate_UserEnableZeroBalance_Success(t *testing.T) {
 	}
 }
 
-// 普通用户、余额<0(欠债)、status 0->1:拒绝(400),token 仍禁用。
-func TestUpdate_UserEnableNegativeBalance_Reject(t *testing.T) {
+// 余额为负时，普通用户仍可手动启用自己的令牌。
+func TestTokenUpdateUserEnableWithDebt(t *testing.T) {
 	h, ctx, db := setupTokenUpdateTest(t)
 	seedUserQuota(t, db, 1, -1)
 	tok := seedTokenStatus(t, db, 1, 0)
@@ -443,22 +443,15 @@ func TestUpdate_UserEnableNegativeBalance_Reject(t *testing.T) {
 	req.SetBodyMap(map[string]any{"status": float64(1)})
 
 	_, err := h.Update(ctx, req)
-	if err == nil {
-		t.Fatal("expected 400 for negative balance enable")
-	}
-	apiErr, ok := err.(*api.APIError)
-	if !ok {
-		t.Fatalf("expected *api.APIError, got %T: %v", err, err)
-	}
-	if apiErr.Status != 400 {
-		t.Fatalf("expected 400, got %d (%s)", apiErr.Status, apiErr.Message)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var reloaded models.Token
 	if err := db.First(&reloaded, tok.ID).Error; err != nil {
 		t.Fatalf("reload: %v", err)
 	}
-	if reloaded.Status != 0 {
-		t.Fatalf("expected status unchanged 0, got %d", reloaded.Status)
+	if reloaded.Status != 1 {
+		t.Fatalf("expected enabled, got %d", reloaded.Status)
 	}
 }
 

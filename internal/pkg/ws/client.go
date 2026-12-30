@@ -3,7 +3,6 @@ package ws
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -180,7 +179,7 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 			return nil, ErrConnClosed
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("rpc error %d: %s", resp.Error.Code, resp.Error.Message)
+			return nil, resp.Error
 		}
 		return resp.Result, nil
 	case <-c.Conn.Done():

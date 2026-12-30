@@ -16,7 +16,7 @@ import { OpenAPIPreviewStep } from "../_components/openapi-import/openapi-previe
 import { acceptsOpenAPIJSON, canConfirmOpenAPIImport, parseOpenAPIFile, toOpenAPIImportInput, type OpenAPIImportDraft } from "../_components/openapi-import/openapi-import-state";
 import { apiServiceErrorMessage } from "../api-service-error";
 
-export function OpenAPIImportWorkspace() {
+function OpenAPIImportWorkspace() {
 	const t = useTranslations("apiServices");
 	const router = useRouter();
 	const previewRequest = useOpenAPIPreview();

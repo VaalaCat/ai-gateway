@@ -62,6 +62,7 @@ export interface CleanupRun {
   deleted: number;
   activeTableIndex: number;
   failurePhase?: "preview" | "delete";
+  previousDeleteUnconfirmed?: boolean;
 }
 
 export interface DataCleanupDependencies {
@@ -113,6 +114,7 @@ async function deletePreviewedTable(
       snapshot_max_key: table.snapshot_max_key,
     });
     table.deleted += batch.deleted;
+    if (batch.next_snapshot_max_key) table.snapshot_max_key = batch.next_snapshot_max_key;
     table.error = undefined;
     publishBatch();
     if (!batch.has_more) return;
@@ -195,14 +197,16 @@ export function useDataCleanup(
           },
         );
       } catch (error) {
+        const requiresNewPreview = table.table === "api_billing_logs" || table.table === "quota_usages";
         table.status = "failed";
         table.error = errorMessage(error);
         await finish(operation, {
           ...runRef.current,
           tables: [...tables],
-          status: isStoppedError(error) ? "stopped" : "paused",
+          status: !requiresNewPreview && isStoppedError(error) ? "stopped" : "paused",
           activeTableIndex: index,
           failurePhase: "delete",
+          previousDeleteUnconfirmed: requiresNewPreview,
         });
         return;
       }
@@ -223,8 +227,11 @@ export function useDataCleanup(
     const operation = operationRef.current + 1;
     operationRef.current = operation;
     stoppedRef.current = false;
+    const current = runRef.current;
+    const previousDeleteUnconfirmed = current.categoryID === categoryID && current.cutoffDate === cutoffDate
+      && current.previousDeleteUnconfirmed;
     const tables: CleanupTableRun[] = [];
-    publish({ categoryID, cutoffDate, status: "previewing", tables, totalToDelete: 0, deleted: 0, activeTableIndex: 0 });
+    publish({ categoryID, cutoffDate, status: "previewing", tables, totalToDelete: 0, deleted: 0, activeTableIndex: 0, previousDeleteUnconfirmed });
 
     for (let index = 0; index < category.tables.length; index += 1) {
       const table = category.tables[index];
@@ -265,7 +272,9 @@ export function useDataCleanup(
         return;
       }
     }
-    publishActive(operation, { ...runRef.current, tables: [...tables], status: "ready", activeTableIndex: 0, failurePhase: undefined });
+    const next: CleanupRun = { ...runRef.current, tables: [...tables], status: "ready", activeTableIndex: 0, failurePhase: undefined };
+    if (previousDeleteUnconfirmed) await finish(operation, next);
+    else publishActive(operation, next);
   }, [finish, isActive, previewTable, publish, publishActive]);
 
   const start = useCallback(async () => {
@@ -289,7 +298,8 @@ export function useDataCleanup(
     const current = runRef.current;
     const index = current.tables.findIndex((table) => table.status === "failed");
     if (current.status !== "paused" || index < 0) return;
-    if (current.failurePhase === "preview") {
+    // 删除结果不明时只生成新预览，等待管理员再次确认。
+    if (current.failurePhase === "preview" || current.previousDeleteUnconfirmed) {
       if (current.categoryID) await preview(current.categoryID, current.cutoffDate);
       return;
     }

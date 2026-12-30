@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/ai-gateway/internal/billing"
 	"github.com/VaalaCat/ai-gateway/internal/consts"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/eventbus"
 	"github.com/VaalaCat/ai-gateway/internal/pkg/events"
@@ -20,9 +21,10 @@ import (
 
 // fakeBroadcaster 捕获 Publisher 发出的广播与定向通知。线程安全：MemoryBus 异步投递。
 type fakeBroadcaster struct {
-	mu       sync.Mutex
-	pushes   []protocol.SyncPushParams
-	notifies []fakeNotify
+	mu         sync.Mutex
+	pushes     []protocol.SyncPushParams
+	notifies   []fakeNotify
+	broadcasts []fakeNotify
 }
 
 type orderedBlockingBroadcaster struct {
@@ -114,12 +116,36 @@ func (b *subscriptionAuditBus) matches(topic string) bool {
 	return false
 }
 
-func (f *fakeBroadcaster) Broadcast(_ string, params any) {
+func (f *fakeBroadcaster) Broadcast(method string, params any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.broadcasts = append(f.broadcasts, fakeNotify{method: method, params: params})
 	if p, ok := params.(protocol.SyncPushParams); ok {
 		f.pushes = append(f.pushes, p)
 	}
+}
+
+func (f *fakeBroadcaster) broadcastSnapshot() []fakeNotify {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeNotify(nil), f.broadcasts...)
+}
+
+func TestQuotaPushTargetsSource(t *testing.T) {
+	bus := eventbus.NewMemoryBus()
+	defer bus.Close()
+	fb := &fakeBroadcaster{}
+	p := &Publisher{hub: fb, bus: bus, version: &atomic.Int64{}, logger: zap.NewNop()}
+	p.Start()
+	usages := []billing.QuotaUsage{{QuotaID: 9, PeriodStart: 120, Metric: billing.MetricCalls, Used: 4}}
+	require.NoError(t, events.PublishQuotaUsagesSync(t.Context(), bus, protocol.QuotaUsagesSync{AgentID: "source", Usages: usages}))
+	waitFor(t, func() bool { return len(fb.notifySnapshot()) > 0 })
+	require.Equal(t, []fakeNotify{{agentID: "source", method: consts.RPCSyncQuotaUsages, params: usages}}, fb.notifySnapshot())
+	require.Empty(t, fb.broadcastSnapshot())
+	change := protocol.BudgetChanged{Owners: []billing.QuotaOwner{{OwnerType: billing.OwnerGroup, OwnerID: 2}}}
+	require.NoError(t, events.PublishBudgetChanged(t.Context(), bus, change))
+	waitFor(t, func() bool { return len(fb.broadcastSnapshot()) > 0 })
+	require.Equal(t, []fakeNotify{{method: consts.RPCSyncBudgetChanged, params: change}}, fb.broadcastSnapshot())
 }
 
 func (f *fakeBroadcaster) NotifyAgent(agentID, method string, params any) {
@@ -151,48 +177,6 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met within 1s")
-}
-
-func TestPublisher_RoutesUserQuotaSyncToSourceAgent(t *testing.T) {
-	bus := eventbus.NewMemoryBus()
-	fb := &fakeBroadcaster{}
-	var version atomic.Int64
-	p := &Publisher{hub: fb, bus: bus, version: &version, logger: zap.NewNop()}
-	p.Start()
-
-	want := protocol.UserQuotaSync{
-		AgentID: "agent-7",
-		Users:   []protocol.SyncedUser{{ID: 3, GroupID: 1, Quota: 50}},
-	}
-	if err := events.PublishUserQuotaSync(context.Background(), bus, want); err != nil {
-		t.Fatalf("publish: %v", err)
-	}
-
-	waitFor(t, func() bool { return len(fb.notifySnapshot()) > 0 })
-
-	notifies := fb.notifySnapshot()
-	if len(notifies) != 1 {
-		t.Fatalf("want 1 notify, got %d", len(notifies))
-	}
-	n := notifies[0]
-	if n.agentID != "agent-7" {
-		t.Fatalf("agentID = %q, want agent-7", n.agentID)
-	}
-	if n.method != consts.RPCSyncUserQuota {
-		t.Fatalf("method = %q, want %q", n.method, consts.RPCSyncUserQuota)
-	}
-	users, ok := n.params.([]protocol.SyncedUser)
-	if !ok {
-		t.Fatalf("params type = %T, want []protocol.SyncedUser", n.params)
-	}
-	if len(users) != 1 || users[0].ID != 3 || users[0].Quota != 50 {
-		t.Fatalf("users payload = %+v, want [{ID:3 ... Quota:50}]", users)
-	}
-
-	// 不应触发全量 Broadcast。
-	if got := len(fb.snapshot()); got != 0 {
-		t.Fatalf("Broadcast count = %d, want 0 (targeted notify only)", got)
-	}
 }
 
 func TestPublisher_BroadcastsPrivateChannelInvalidate(t *testing.T) {

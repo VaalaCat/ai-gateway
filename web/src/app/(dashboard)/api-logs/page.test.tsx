@@ -240,6 +240,17 @@ describe("APILogsPage list explorer", () => {
     expect(screen.getByText("2 / 3")).toBeInTheDocument();
   });
 
+  it("clicking the source keeps other filters, resets pagination and does not expand", async () => {
+    state.query = "user_id=2&plan_id=1&status_code=200&page=2";
+    state.logs = { ...page(), data: { data: [{ ...log, funding_source_id: 11, funding_source_name: "Pro", plan_id: 1 }], total: 20, page: 2, page_size: 10 } };
+    const user = userEvent.setup();
+    render(<APILogsPage />);
+    expect(state.logQueries.at(-1)).toMatchObject({ user_id: 2, plan_id: 1, status_code: 200, page: 2 });
+    await user.click(screen.getByRole("button", { name: "Pro #11" }));
+    expect(screen.queryByText(`details:${log.request_id}`)).not.toBeInTheDocument();
+    expect(state.replace).toHaveBeenLastCalledWith("/api-logs?user_id=2&plan_id=1&status_code=200&funding_source_id=11");
+  });
+
   it("keeps placeholder rows visible during background fetching", () => {
     state.logs = { ...page(), isFetching: true };
 

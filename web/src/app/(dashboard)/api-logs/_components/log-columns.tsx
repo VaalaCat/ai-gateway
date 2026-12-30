@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import type { APIRequestLog } from "@/lib/api/api-logs";
 import { formatFileSize } from "@/lib/utils/format";
 import { APILogTokenIdentity } from "./token-identity";
+import { FundingSourceLogValue } from "@/components/billing/funding-source-logs";
 
 export const defaultLogColumnVisibility: VisibilityState = {
   request_id: false,
@@ -31,9 +32,10 @@ function SnapshotName({ value }: { value: string | undefined }) {
 
 export function useLogColumns(
   onViewRaw: (request: APIRequestLog) => void,
-  { showInternal = true }: { showInternal?: boolean } = {},
+  { showInternal = true, onSelectSource }: { showInternal?: boolean; onSelectSource?: (id: number, userId?: number) => void } = {},
 ) {
   const t = useTranslations("apiLogs");
+  const tb = useTranslations("budget");
 
   return useMemo<ColumnDef<APIRequestLog>[]>(() => {
     const columns: ColumnDef<APIRequestLog>[] = [
@@ -163,11 +165,16 @@ export function useLogColumns(
       cell: ({ row }) => <CostCell amount={row.original.total_cost} />,
     },
     {
+      id: "funding_source_id",
+      header: tb("fundingSource"),
+      cell: ({ row }) => <FundingSourceLogValue source={row.original} onSelect={onSelectSource && ((id) => onSelectSource(id, row.original.user_id))} />,
+    },
+    {
       id: "createdAt",
       header: t("createdAt"),
       cell: ({ row }) => <DateCell timestamp={row.original.created_at} />,
     },
     ];
     return columns;
-  }, [onViewRaw, showInternal, t]);
+  }, [onSelectSource, onViewRaw, showInternal, t, tb]);
 }

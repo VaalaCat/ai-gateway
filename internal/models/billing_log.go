@@ -4,6 +4,8 @@ type BillingLog struct {
 	ID                uint     `gorm:"primaryKey;index:idx_billing_logs_created_id,priority:2" json:"id"`
 	RequestID         string   `gorm:"size:64;uniqueIndex" json:"request_id"`
 	UserID            uint     `gorm:"index" json:"user_id"`
+	FundingSourceID   uint     `gorm:"not null;default:0" json:"funding_source_id"`
+	StartedAt         int64    `gorm:"not null;default:0" json:"started_at"`
 	TokenID           uint     `gorm:"index" json:"token_id"`
 	TokenName         string   `gorm:"size:64" json:"token_name"`
 	ChannelID         uint     `gorm:"index" json:"channel_id"`

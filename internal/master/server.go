@@ -184,10 +184,6 @@ type Server struct {
 	// setting. It starts only after Run commits and stops before database close.
 	BillingLogRetention *billing.LogRetentionWorker
 
-	// LimitEvaluator periodically evaluates per-channel usage limits,
-	// toggling Status + LimitState. Stopped in Shutdown.
-	LimitEvaluator *billing.LimitEvaluator
-
 	// BYOKProvider 是 BYOK cipher 的注入点。private_channel.Handler
 	// 通过它获取 *Cipher，避免污染 app.Application 顶层接口。
 	BYOKProvider byokcrypto.Provider
@@ -303,6 +299,9 @@ func New(cfg config.MasterRuntimeProvider, logger *zap.Logger) (*Server, error) 
 		}
 	}()
 
+	if err := masterdatabase.MigrateBilling(context.Background(), db, logDB, logger); err != nil {
+		return nil, fmt.Errorf("migrate billing: %w", err)
+	}
 	if err := models.SeedDefaultUserGroup(db); err != nil {
 		return nil, fmt.Errorf("seed default user group: %w", err)
 	}
@@ -568,13 +567,6 @@ func New(cfg config.MasterRuntimeProvider, logger *zap.Logger) (*Server, error) 
 	// 成功后才 200,把 ack 语义从"进了内存 bus"收紧到"已持久化"。ws 路径(usage.reported
 	// 订阅)不受影响,仍走上面 settler.Start() 的异步 Settle。
 	s.Hub.SettleUsage = settler.SettleBatch
-	checker := billing.NewQuotaChecker(application, bus, logger)
-	checker.Start()
-
-	limitEvalSec := dao.NewAdminQuery(dao.NewContext(application)).Setting().LookupInt(
-		"channel.limit_eval_interval_seconds", 30,
-	)
-	s.LimitEvaluator = billing.NewLimitEvaluator(application, bus, logger, time.Duration(limitEvalSec)*time.Second)
 
 	s.setupMiddleware()
 	s.setupRoutes()
@@ -1053,6 +1045,10 @@ func (s *Server) setupRoutes() {
 	userAuth.GET("/billing/tokens", api.Adapt(adapter, api.BindQuery, billingH.ListTokens))
 	userAuth.GET("/billing/tokens/:token_id/daily", api.Adapt(adapter, api.BindURIAndQuery, billingH.TokenDaily))
 	userAuth.GET("/billing/overview", api.Adapt(adapter, api.BindQuery, billingH.Overview))
+	userAuth.GET("/billing/account", api.Adapt(adapter, api.BindQuery, billingH.Account))
+	userAuth.GET("/billing/funding-source-options", api.Adapt(adapter, api.BindQuery, billingH.FundingSourceOptions))
+	userAuth.GET("/billing/plans", api.Adapt(adapter, api.BindQuery, billingH.PublicPlans))
+	userAuth.POST("/billing/plans/:id/purchase", api.Adapt(adapter, api.BindURIAndJSON, billingH.Purchase))
 
 	userAuth.GET("/stats/overview", api.Adapt(adapter, api.BindNone, statsH.Overview))
 	userAuth.GET("/stats/trend", api.Adapt(adapter, api.BindQuery, statsH.Trend))
@@ -1080,6 +1076,25 @@ func (s *Server) setupRoutes() {
 	auth.GET("/logs", api.Adapt(adapter, api.BindQuery, logH.List))
 	auth.GET("/logs/:request_id/trace", api.Adapt(adapter, api.BindURI, logH.GetTrace))
 	auth.GET("/billing/channels", api.Adapt(adapter, api.BindQuery, billingH.ListChannels))
+	auth.POST("/users/:id/funding-sources", api.Adapt(adapter, api.BindURIAndJSON, billingH.Grant))
+	auth.GET("/billing/plans", api.Adapt(adapter, api.BindQuery, billingH.AdminPlans))
+	auth.POST("/billing/plans", api.Adapt(adapter, api.BindJSON, billingH.CreatePlan))
+	auth.GET("/billing/plans/:id", api.Adapt(adapter, api.BindURI, billingH.GetPlan))
+	auth.PUT("/billing/plans/:id", api.Adapt(adapter, api.BindURIAndJSON, billingH.UpdatePlan))
+	auth.PUT("/billing/plans/:id/purchasable", api.Adapt(adapter, api.BindURIAndStrictJSONText, billingH.SetPlanPurchasable))
+	auth.DELETE("/billing/plans/:id", api.Adapt(adapter, api.BindURI, billingH.EndPlan))
+	auth.GET("/billing/funding-sources", api.Adapt(adapter, api.BindQuery, billingH.FundingList))
+	auth.GET("/billing/funding-source-options", api.Adapt(adapter, api.BindQuery, billingH.FundingSourceOptions))
+	auth.GET("/billing/funding-sources/:id", api.Adapt(adapter, api.BindURI, billingH.GetFunding))
+	auth.PUT("/billing/funding-sources/:id", api.Adapt(adapter, api.BindURIAndJSON, billingH.UpdateFunding))
+	auth.DELETE("/billing/funding-sources/:id", api.Adapt(adapter, api.BindURI, billingH.EndFunding))
+	auth.GET("/billing/quotas", api.Adapt(adapter, api.BindQuery, billingH.Quotas))
+	auth.POST("/billing/quotas", api.Adapt(adapter, api.BindJSON, billingH.CreateQuota))
+	auth.GET("/billing/quotas/:id", api.Adapt(adapter, api.BindURI, billingH.GetQuota))
+	auth.PUT("/billing/quotas/:id", api.Adapt(adapter, api.BindURIAndJSON, billingH.UpdateQuota))
+	auth.DELETE("/billing/quotas/:id", api.Adapt(adapter, api.BindURI, billingH.EndQuota))
+	auth.PUT("/billing/quotas/:id/usage", api.Adapt(adapter, api.BindURIAndJSON, billingH.CorrectQuotaUsage))
+	auth.GET("/billing/quota-usages", api.Adapt(adapter, api.BindQuery, billingH.QuotaUsages))
 	auth.GET("/billing/channels/:channel_id/daily", api.Adapt(adapter, api.BindURIAndQuery, billingH.ChannelDaily))
 	auth.POST("/billing/rebuild", api.Adapt(adapter, api.BindOptionalJSON, billingH.Rebuild))
 	auth.GET("/billing/rebuild/jobs", api.Adapt(adapter, api.BindNone, billingH.ListRebuildJobs))
@@ -1255,12 +1270,12 @@ func (s *Server) InitAdminUser(username, password string) error {
 		return nil
 	}
 	hashed, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	return s.DB.Create(&models.User{
+	return dao.NewAdminMutation(dao.NewContext(s.App)).User().CreateWithWallet(&models.User{
 		Username: username,
 		Password: string(hashed),
 		Role:     2,
 		Status:   1,
-	}).Error
+	})
 }
 
 func (s *Server) loadVersion() {
@@ -1513,9 +1528,6 @@ func (s *Server) commitRunResources(startupCtx, rootCtx context.Context, startup
 	}
 	if s.BillingLogRetention != nil {
 		start(func() { s.BillingLogRetention.Start(rootCtx) })
-	}
-	if s.LimitEvaluator != nil {
-		start(s.LimitEvaluator.Start)
 	}
 	s.lifecycleMu.Unlock()
 	if s.beforeRunRelease != nil {
@@ -2018,10 +2030,6 @@ func (s *Server) finalizeShutdown(ctx context.Context, startupDone <-chan struct
 			<-s.BillingLogRetention.Done()
 		}
 	}
-	if s.LimitEvaluator != nil {
-		_ = s.LimitEvaluator.Close(ctx)
-		<-s.LimitEvaluator.Done()
-	}
 	if s.Heartbeat != nil {
 		// behavior change: root cancellation stops ticker work, while the still-live
 		// caller context remains available for the graceful final persistence.
@@ -2171,9 +2179,6 @@ func (s *Server) ResourceCountsForTest() app.ResourceCounts {
 	}
 	if s.BillingLogRetention != nil {
 		owned = append(owned, s.BillingLogRetention.ResourceCounts())
-	}
-	if s.LimitEvaluator != nil {
-		owned = append(owned, s.LimitEvaluator.ResourceCounts())
 	}
 	for _, current := range owned {
 		counts.LifecycleWorkers += current.LifecycleWorkers
